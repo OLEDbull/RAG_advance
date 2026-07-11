@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAG 智能问答系统</title>
+<style>
+/* ==================== CSS 变量 ==================== */
+:root {
+  --bg: #0f0f13;
+  --surface: #18181f;
+  --surface-2: #1e1e27;
+  --surface-3: #25252f;
+  --border: #2a2a36;
+  --text: #e4e4e7;
+  --text-muted: #8b8b96;
+  --brand: #6c5ce7;
+  --brand-soft: #4b3fe3;
+  --brand-light: rgba(108, 92, 231, 0.12);
+  --accent: #00d2aa;
+  --accent-light: rgba(0, 210, 170, 0.12);
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --radius: 8px;
+  --radius-lg: 14px;
+  --sidebar-w: 280px;
+  --font: -apple-system, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* ==================== Reset ==================== */
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: var(--font); background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--border); }
+
+/* ==================== Layout ==================== */
+.app { display: flex; height: 100vh; }
+
+/* ---- Sidebar ---- */
+.sidebar {
+  width: var(--sidebar-w);
+  min-width: var(--sidebar-w);
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.sidebar-header {
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.logo { display: flex; align-items: center; gap: 10px; }
+.logo-icon {
+  width: 32px; height: 32px;
+  background: linear-gradient(135deg, var(--brand), var(--brand-soft));
+  border-radius: 8px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 16px; font-weight: 700; color: #fff;
+}
+.logo-text { font-size: 15px; font-weight: 600; letter-spacing: -0.3px; }
+.logo-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+.sidebar-tabs { display: flex; padding: 0 12px; border-bottom: 1px solid var(--border); }
+.tab {
+  padding: 10px 14px; font-size: 12px; color: var(--text-muted);
+  cursor: pointer; border-bottom: 2px solid transparent; transition: all .2s;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--brand); border-bottom-color: var(--brand); }
+
+.sidebar-body { flex: 1; overflow-y: auto; padding: 16px; }
+.tab-content { display: none; }
+.tab-content.active { display: block; }
+
+/* ---- Upload Section ---- */
+.section-title { font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 10px; }
+.upload-zone {
+  border: 2px dashed var(--border); border-radius: var(--radius);
+  padding: 24px 16px; text-align: center; cursor: pointer; transition: all .2s;
+}
+.upload-zone:hover { border-color: var(--brand); background: var(--brand-light); }
+.upload-zone.dragover { border-color: var(--brand); background: var(--brand-light); }
+.upload-icon { font-size: 24px; margin-bottom: 8px; }
+.upload-text { font-size: 12px; color: var(--text-muted); }
+.upload-formats { font-size: 10px; color: var(--text-muted); margin-top: 6px; }
+
+textarea.text-input {
+  width: 100%; min-height: 100px; background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--text); padding: 10px 12px; font-size: 13px; font-family: var(--font);
+  resize: vertical; outline: none; transition: border .2s;
+}
+textarea.text-input:focus { border-color: var(--brand); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 16px; border-radius: var(--radius); font-size: 13px; font-weight: 500;
+  cursor: pointer; border: none; transition: all .15s; font-family: var(--font);
+}
+.btn-primary { background: var(--brand); color: #fff; }
+.btn-primary:hover { background: var(--brand-soft); }
+.btn-secondary { background: var(--surface-3); color: var(--text); }
+.btn-secondary:hover { background: var(--border); }
+.btn-danger { background: rgba(239, 68, 68, 0.15); color: var(--danger); }
+.btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+.btn-sm { padding: 5px 12px; font-size: 12px; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* ---- Stats Cards ---- */
+.stat-card {
+  background: var(--surface-2); border-radius: var(--radius); padding: 12px 14px;
+  margin-bottom: 8px;
+}
+.stat-label { font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+.stat-value { font-size: 18px; font-weight: 600; }
+.stat-badge {
+  display: inline-block; padding: 2px 8px; border-radius: 12px;
+  font-size: 10px; font-weight: 600;
+}
+.badge-ok { background: var(--accent-light); color: var(--accent); }
+.badge-warn { background: rgba(245, 158, 11, 0.12); color: var(--warn); }
+.badge-off { background: rgba(139, 139, 150, 0.12); color: var(--text-muted); }
+
+/* ---- Chunk List ---- */
+.chunk-item {
+  background: var(--surface-2); border-radius: var(--radius); padding: 10px 12px;
+  margin-bottom: 6px; cursor: pointer; transition: all .15s;
+  border: 1px solid transparent;
+}
+.chunk-item:hover { border-color: var(--brand); background: var(--surface-3); }
+.chunk-meta { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.chunk-index { font-size: 10px; color: var(--text-muted); font-family: var(--mono); }
+.chunk-type { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: var(--surface-3); color: var(--text-muted); }
+.chunk-preview { font-size: 12px; color: var(--text-muted); line-height: 1.5; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.chunk-tokens { font-size: 10px; color: var(--text-muted); margin-top: 4px; }
+
+/* ---- Config List ----=== */
+.config-section { margin-bottom: 16px; }
+.config-section-title { font-size: 11px; font-weight: 600; color: var(--brand); margin-bottom: 6px; }
+.config-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 12px; }
+.config-key { color: var(--text-muted); }
+.config-val { color: var(--text); font-family: var(--mono); font-size: 11px; }
+
+/* ==================== Main Area ==================== */
+.main {
+  flex: 1; display: flex; flex-direction: column; overflow: hidden;
+}
+
+/* ---- Top Bar ---- */
+.topbar {
+  height: 56px; min-height: 56px;
+  border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 24px; background: var(--surface);
+}
+.topbar-left { display: flex; align-items: center; gap: 12px; }
+.topbar-title { font-size: 16px; font-weight: 600; }
+.topbar-right { display: flex; align-items: center; gap: 8px; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; }
+.status-ready { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.status-idle { background: var(--text-muted); }
+.status-text { font-size: 12px; color: var(--text-muted); }
+
+/* ---- Chat Area ---- */
+.chat-area {
+  flex: 1; overflow-y: auto; padding: 24px 32px;
+}
+.chat-empty {
+  height: 100%; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; text-align: center;
+}
+.chat-empty-icon {
+  width: 64px; height: 64px; border-radius: 16px;
+  background: linear-gradient(135deg, var(--brand), var(--brand-soft));
+  display: flex; align-items: center; justify-content: center;
+  font-size: 28px; margin-bottom: 20px;
+}
+.chat-empty-title { font-size: 22px; font-weight: 600; margin-bottom: 8px; }
+.chat-empty-desc { font-size: 14px; color: var(--text-muted); max-width: 400px; line-height: 1.6; }
+.chat-empty-suggestions { display: flex; gap: 8px; margin-top: 24px; flex-wrap: wrap; justify-content: center; }
+.suggestion {
+  padding: 8px 16px; border-radius: 20px; border: 1px solid var(--border);
+  font-size: 13px; cursor: pointer; transition: all .2s; color: var(--text-muted);
+}
+.suggestion:hover { border-color: var(--brand); color: var(--text); background: var(--brand-light); }
+
+/* ---- Message Bubbles ---- */
+.msg { margin-bottom: 24px; max-width: 800px; }
+.msg-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.msg-avatar { width: 28px; height: 28px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 14px; }
+.msg-avatar-user { background: var(--surface-3); }
+.msg-avatar-bot { background: linear-gradient(135deg, var(--brand), var(--brand-soft)); color: #fff; }
+.msg-role { font-size: 13px; font-weight: 600; }
+.msg-time { font-size: 11px; color: var(--text-muted); }
+.msg-body {
+  padding: 14px 18px; border-radius: var(--radius-lg); font-size: 14px; line-height: 1.7;
+}
+.msg-body-user { background: var(--surface-2); }
+.msg-body-bot { background: var(--surface-2); border: 1px solid var(--border); }
+
+/* ---- Answer Details ---- */
+.answer-meta { display: flex; gap: 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.meta-item { display: flex; align-items: center; gap: 6px; }
+.meta-label { font-size: 11px; color: var(--text-muted); }
+.meta-value { font-size: 13px; font-weight: 600; }
+.confidence-bar { width: 60px; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.confidence-fill { height: 100%; border-radius: 2px; transition: width .4s; }
+
+/* ---- Confidence Dimensions ---- */
+.dims-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 12px; }
+.dim-card { text-align: center; }
+.dim-label { font-size: 10px; color: var(--text-muted); margin-bottom: 4px; }
+.dim-bar { height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.dim-fill { height: 100%; border-radius: 2px; transition: width .4s; }
+.dim-val { font-size: 11px; font-weight: 600; margin-top: 3px; }
+
+/* ---- Citations ----=== */
+.citations { margin-top: 12px; }
+.citations-title { font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; }
+.citation-item {
+  display: flex; gap: 8px; padding: 8px 10px; background: var(--surface-3);
+  border-radius: var(--radius); margin-bottom: 4px; font-size: 12px;
+}
+.citation-num { font-weight: 700; color: var(--brand); min-width: 20px; }
+.citation-source { color: var(--text); flex: 1; }
+.citation-page { color: var(--text-muted); font-size: 11px; }
+
+/* ---- Retrieved Items ---- */
+.retrieved-section { margin-top: 14px; }
+.retrieved-title { font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; cursor: pointer; }
+.retrieved-list { display: none; }
+.retrieved-list.show { display: block; }
+.retrieved-item {
+  background: var(--surface-3); border-radius: var(--radius); padding: 10px 12px;
+  margin-bottom: 6px; border-left: 3px solid var(--border);
+}
+.retrieved-item-header { display: flex; justify-content: space-between; margin-bottom: 4px; }
+.retrieved-rank { font-size: 11px; font-weight: 600; color: var(--brand); }
+.retrieved-score { font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
+.retrieved-source { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: var(--surface-2); color: var(--text-muted); }
+.retrieved-content { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+
+/* ---- Input Bar ---- */
+.input-bar {
+  padding: 16px 24px 20px; border-top: 1px solid var(--border); background: var(--surface);
+}
+.input-row { display: flex; gap: 10px; align-items: flex-end; max-width: 800px; margin: 0 auto; }
+.input-field {
+  flex: 1; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 12px 16px; color: var(--text);
+  font-size: 14px; font-family: var(--font); outline: none; transition: border .2s;
+  resize: none; max-height: 120px; min-height: 44px; line-height: 1.5;
+}
+.input-field:focus { border-color: var(--brand); }
+.send-btn {
+  width: 44px; height: 44px; border-radius: var(--radius-lg);
+  background: var(--brand); border: none; cursor: pointer;
+  display: flex; align-items: center; justify-content: center; transition: all .15s;
+}
+.send-btn:hover { background: var(--brand-soft); }
+.send-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+.send-icon { width: 18px; height: 18px; fill: #fff; }
+
+/* ---- Loading ---- */
+.loading-dots { display: flex; gap: 4px; padding: 4px 0; }
+.loading-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); animation: bounce .6s infinite alternate; }
+.loading-dot:nth-child(2) { animation-delay: .2s; }
+.loading-dot:nth-child(3) { animation-delay: .4s; }
+@keyframes bounce { to { transform: translateY(-6px); opacity: 0.3; } }
+
+/* ---- History ---- */
+.history-item {
+  padding: 8px 10px; background: var(--surface-2); border-radius: var(--radius);
+  margin-bottom: 4px; cursor: pointer; transition: all .15s;
+}
+.history-item:hover { background: var(--surface-3); }
+.history-q { font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-a { font-size: 11px; color: var(--text-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-conf { font-size: 10px; color: var(--text-muted); margin-top: 2px; }
+
+/* ---- Toast ---- */
+.toast {
+  position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%);
+  padding: 10px 20px; border-radius: var(--radius); font-size: 13px;
+  z-index: 1000; opacity: 0; transition: opacity .3s, transform .3s;
+  pointer-events: none;
+}
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(-10px); }
+.toast-success { background: var(--accent); color: #fff; }
+.toast-error { background: var(--danger); color: #fff; }
+.toast-info { background: var(--brand); color: #fff; }
+
+/* ---- Responsive ---- */
+@media (max-width: 768px) {
+  .sidebar { display: none; }
+  .chat-area { padding: 16px; }
+  .dims-grid { grid-template-columns: repeat(3, 1fr); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ==================== Sidebar ==================== -->
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <div class="logo">
+        <div class="logo-icon">R</div>
+        <div>
+          <div class="logo-text">RAG 系统</div>
+          <div class="logo-sub">智能问答 v1.0</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sidebar-tabs">
+      <div class="tab active" data-tab="docs">文档</div>
+      <div class="tab" data-tab="stats">状态</div>
+      <div class="tab" data-tab="config">配置</div>
+      <div class="tab" data-tab="history">历史</div>
+    </div>
+
+    <div class="sidebar-body">
+      <!-- Tab: 文档管理 -->
+      <div class="tab-content active" id="tab-docs">
+        <div class="section-title">上传文档</div>
+        <div class="upload-zone" id="uploadZone">
+          <div class="upload-icon">📄</div>
+          <div class="upload-text">点击或拖拽文件到此处</div>
+          <div class="upload-formats">PDF / DOCX / MD / TXT / HTML</div>
+        </div>
+        <input type="file" id="fileInput" hidden accept=".pdf,.docx,.md,.txt,.html" style="display:none">
+
+        <div style="margin-top:20px">
+          <div class="section-title">粘贴文本</div>
+          <textarea class="text-input" id="textInput" placeholder="输入或粘贴文本内容..."></textarea>
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <button class="btn btn-primary btn-sm" onclick="ingestText()" style="flex:1">入库</button>
+            <button class="btn btn-secondary btn-sm" onclick="document.getElementById('textInput').value=''">清空</button>
+          </div>
+        </div>
+
+        <div style="margin-top:20px">
+          <div class="section-title">已入库切片 (<span id="chunkCount">0</span>)</div>
+          <div id="chunkList"></div>
+        </div>
+      </div>
+
+      <!-- Tab: 状态 -->
+      <div class="tab-content" id="tab-stats">
+        <div class="section-title">系统状态</div>
+        <div id="statsContent"></div>
+      </div>
+
+      <!-- Tab: 配置 -->
+      <div class="tab-content" id="tab-config">
+        <div class="section-title">当前配置</div>
+        <div id="configContent"></div>
+      </div>
+
+      <!-- Tab: 历史 -->
+      <div class="tab-content" id="tab-history">
+        <div class="section-title">查询历史</div>
+        <div id="historyList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Main ==================== -->
+  <div class="main">
+    <div class="topbar">
+      <div class="topbar-left">
+        <div class="topbar-title">智能问答</div>
+      </div>
+      <div class="topbar-right">
+        <div class="status-dot status-idle" id="statusDot"></div>
+        <div class="status-text" id="statusText">未就绪</div>
+        <button class="btn btn-secondary btn-sm" onclick="resetPipeline()" style="margin-left:8px">重置</button>
+      </div>
+    </div>
+
+    <div class="chat-area" id="chatArea">
+      <div class="chat-empty" id="chatEmpty">
+        <div class="chat-empty-icon">💬</div>
+        <div class="chat-empty-title">开始提问</div>
+        <div class="chat-empty-desc">上传文档后,输入问题即可获得带引用溯源和置信度评估的答案</div>
+        <div class="chat-empty-suggestions" id="suggestions">
+          <div class="suggestion" onclick="fillQuestion('什么是 RAG 技术?')">什么是 RAG 技术?</div>
+          <div class="suggestion" onclick="fillQuestion('BM25 和向量检索有什么区别?')">BM25 和向量检索的区别</div>
+          <div class="suggestion" onclick="fillQuestion('精排层的作用是什么?')">精排层的作用</div>
+        </div>
+      </div>
+      <div id="chatMessages"></div>
+    </div>
+
+    <div class="input-bar">
+      <div class="input-row">
+        <textarea class="input-field" id="queryInput" placeholder="输入问题,Enter 发送..." rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+        <button class="send-btn" id="sendBtn" onclick="sendQuery()">
+          <svg class="send-icon" viewBox="0 0 24 24"><path d="M2 21l21-9L2 3v7l15 2-15 2v7z"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ==================== 全局状态 ====================
+let isQuerying = false;
+
+// ==================== Tab 切换 ====================
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+    tab.classList.add('active');
+    document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
+    if (tab.dataset.tab === 'stats') loadStats();
+    if (tab.dataset.tab === 'config') loadConfig();
+    if (tab.dataset.tab === 'history') loadHistory();
+  });
+});
+
+// ==================== 文件上传 ====================
+const uploadZone = document.getElementById('uploadZone');
+const fileInput = document.getElementById('fileInput');
+
+uploadZone.addEventListener('click', () => fileInput.click());
+uploadZone.addEventListener('dragover', e => { e.preventDefault(); uploadZone.classList.add('dragover'); });
+uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('dragover'));
+uploadZone.addEventListener('drop', e => {
+  e.preventDefault(); uploadZone.classList.remove('dragover');
+  if (e.dataTransfer.files.length) uploadFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', e => { if (e.target.files.length) uploadFile(e.target.files[0]); });
+
+async function uploadFile(file) {
+  const formData = new FormData();
+  formData.append('file', file);
+  showToast('正在入库: ' + file.name, 'info');
+  try {
+    const res = await fetch('/api/ingest/file', { method: 'POST', body: formData });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`入库成功: ${data.chunk_count} 个切片`, 'success');
+      updateStats(); loadChunks();
+    } else {
+      showToast('入库失败: ' + (data.detail || '未知错误'), 'error');
+    }
+  } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
+}
+
+async function ingestText() {
+  const text = document.getElementById('textInput').value.trim();
+  if (!text) { showToast('请输入文本', 'error'); return; }
+  try {
+    const res = await fetch('/api/ingest/text', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ text, label: 'web_text' }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`入库成功: ${data.chunk_count} 个切片`, 'success');
+      updateStats(); loadChunks();
+    } else { showToast('入库失败: ' + (data.detail || ''), 'error'); }
+  } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
+}
+
+// ==================== 查询 ====================
+function handleKey(e) {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuery(); }
+}
+function autoResize(el) { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 120) + 'px'; }
+function fillQuestion(q) { document.getElementById('queryInput').value = q; autoResize(document.getElementById('queryInput')); document.getElementById('queryInput').focus(); }
+
+async function sendQuery() {
+  const input = document.getElementById('queryInput');
+  const question = input.value.trim();
+  if (!question || isQuerying) return;
+  isQuerying = true;
+  document.getElementById('sendBtn').disabled = true;
+
+  // 隐藏空状态
+  document.getElementById('chatEmpty').style.display = 'none';
+
+  // 渲染用户消息
+  appendMessage('user', question);
+  input.value = ''; input.style.height = 'auto';
+
+  // 渲染 loading
+  const botMsgId = appendMessage('bot', '', true);
+
+  try {
+    const res = await fetch('/api/query', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ question }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      updateBotMessage(botMsgId, data);
+      updateStats(); loadHistory();
+    } else {
+      updateBotMessage(botMsgId, null, data.detail || '查询失败');
+    }
+  } catch(e) {
+    updateBotMessage(botMsgId, null, e.message);
+  } finally {
+    isQuerying = false;
+    document.getElementById('sendBtn').disabled = false;
+  }
+}
+
+// ==================== 消息渲染 ====================
+function appendMessage(role, text, isLoading = false) {
+  const container = document.getElementById('chatMessages');
+  const msgDiv = document.createElement('div');
+  msgDiv.className = 'msg';
+
+  const now = new Date();
+  const time = now.getHours().toString().padStart(2,'0') + ':' + now.getMinutes().toString().padStart(2,'0');
+
+  msgDiv.innerHTML = `
+    <div class="msg-header">
+      <div class="msg-avatar msg-avatar-${role}">${role === 'user' ? '我' : 'AI'}</div>
+      <div class="msg-role">${role === 'user' ? '我' : 'RAG'}</div>
+      <div class="msg-time">${time}</div>
+    </div>
+    <div class="msg-body msg-body-${role}" id="msg-body-${Date.now()}">
+      ${isLoading ? '<div class="loading-dots"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div>' : escapeHtml(text)}
+    </div>
+  `;
+  container.appendChild(msgDiv);
+  const bodyId = msgDiv.querySelector('.msg-body').id;
+  if (isLoading) msgDiv.dataset.bodyId = bodyId;
+  scrollToBottom();
+  return bodyId;
+}
+
+function updateBotMessage(bodyId, data, error = null) {
+  const el = document.getElementById(bodyId);
+  if (!el) return;
+
+  if (error) {
+    el.innerHTML = `<span style="color:var(--danger)">⚠ ${escapeHtml(error)}</span>`;
+    return;
+  }
+
+  let html = escapeHtml(data.answer).replace(/\n/g, '<br>');
+
+  // 答案元数据
+  const conf = data.confidence;
+  const confColor = conf >= 0.7 ? 'var(--accent)' : conf >= 0.4 ? 'var(--warn)' : 'var(--danger)';
+  const confLabel = data.is_confident ? '高置信' : '低置信';
+
+  html += `<div class="answer-meta">`;
+  html += `<div class="meta-item"><span class="meta-label">置信度</span><div class="confidence-bar"><div class="confidence-fill" style="width:${conf*100}%;background:${confColor}"></div></div><span class="meta-value" style="color:${confColor}">${(conf*100).toFixed(0)}%</span></div>`;
+  html += `<div class="meta-item"><span class="meta-label">引用</span><span class="meta-value">${data.citations.length} 个</span></div>`;
+  html += `</div>`;
+
+  // 置信度维度
+  const dims = data.confidence_dimensions || {};
+  if (Object.keys(dims).length) {
+    html += `<div class="dims-grid">`;
+    const dimLabels = {coverage:'覆盖度', citation:'引用率', completeness:'充实度', certainty:'确定性', relevance:'相关性'};
+    const dimColors = ['var(--brand)', 'var(--accent)', '#f59e0b', '#ec4899', '#06b6d4'];
+    let di = 0;
+    for (const [k, v] of Object.entries(dims)) {
+      const c = dimColors[di % dimColors.length];
+      html += `<div class="dim-card"><div class="dim-label">${dimLabels[k]||k}</div><div class="dim-bar"><div class="dim-fill" style="width:${v*100}%;background:${c}"></div></div><div class="dim-val">${(v*100).toFixed(0)}%</div></div>`;
+      di++;
+    }
+    html += `</div>`;
+  }
+
+  // 引用清单
+  const citList = data.citation_list || [];
+  if (citList.length) {
+    html += `<div class="citations"><div class="citations-title">参考文献</div>`;
+    citList.forEach(c => {
+      html += `<div class="citation-item"><span class="citation-num">[${c.number}]</span><span class="citation-source">${escapeHtml(c.source)}</span>${c.page ? `<span class="citation-page">第${c.page}页</span>` : ''}</div>`;
+    });
+    html += `</div>`;
+  }
+
+  // 检索结果
+  const items = data.retrieved_items || [];
+  if (items.length) {
+    html += `<div class="retrieved-section">`;
+    html += `<div class="retrieved-title" onclick="this.nextElementSibling.classList.toggle('show')">📎 检索来源 (${items.length}) ▾</div>`;
+    html += `<div class="retrieved-list">`;
+    items.forEach(item => {
+      html += `<div class="retrieved-item">
+        <div class="retrieved-item-header">
+          <div><span class="retrieved-rank">#${item.rank}</span> <span class="retrieved-source">${item.source}</span></div>
+          <span class="retrieved-score">${item.score.toFixed(4)}</span>
+        </div>
+        <div class="retrieved-content">${escapeHtml(item.content)}</div>
+      </div>`;
+    });
+    html += `</div></div>`;
+  }
+
+  el.innerHTML = html;
+  scrollToBottom();
+}
+
+function scrollToBottom() {
+  const area = document.getElementById('chatArea');
+  area.scrollTop = area.scrollHeight;
+}
+
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text || '';
+  return div.innerHTML;
+}
+
+// ==================== 状态更新 ====================
+async function updateStats() {
+  try {
+    const res = await fetch('/api/stats');
+    const data = await res.json();
+
+    const dot = document.getElementById('statusDot');
+    const txt = document.getElementById('statusText');
+    if (data.is_ready) {
+      dot.className = 'status-dot status-ready';
+      txt.textContent = `就绪 · ${data.chunk_count} 切片`;
+    } else {
+      dot.className = 'status-dot status-idle';
+      txt.textContent = '未就绪';
+    }
+    document.getElementById('chunkCount').textContent = data.chunk_count || 0;
+  } catch(e) {}
+}
+
+async function loadStats() {
+  try {
+    const res = await fetch('/api/stats');
+    const data = await res.json();
+    const el = document.getElementById('statsContent');
+
+    let html = '';
+    html += `<div class="stat-card"><div class="stat-label">流水线状态</div><div class="stat-value">${data.is_ready ? '<span class="stat-badge badge-ok">就绪</span>' : '<span class="stat-badge badge-off">空闲</span>'}</div></div>`;
+    html += `<div class="stat-card"><div class="stat-label">已入库切片</div><div class="stat-value">${data.chunk_count}</div></div>`;
+    html += `<div class="stat-card"><div class="stat-label">LLM 模式</div><div class="stat-value" style="font-size:14px">${data.llm_mode}</div></div>`;
+    html += `<div class="stat-card"><div class="stat-label">精排模式</div><div class="stat-value" style="font-size:14px">${data.reranker_mock ? 'Mock' : 'Cross-Encoder'}</div></div>`;
+
+    el.innerHTML = html;
+  } catch(e) {}
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch('/api/config');
+    const data = await res.json();
+    const el = document.getElementById('configContent');
+
+    const sections = {
+      '预处理': ['chunk_strategy', 'chunk_size', 'chunk_overlap', 'min_chunk_size', 'semantic_threshold'],
+      '召回': ['bm25_top_k', 'vector_top_k', 'rrf_k', 'embedding_model', 'embedding_dim', 'embedding_mode', 'use_faiss'],
+      '精排': ['rerank_top_k', 'rerank_model', 'noise_threshold'],
+      '生成': ['llm_mode', 'llm_api_base', 'llm_model', 'llm_max_tokens', 'llm_temperature', 'confidence_threshold', 'max_context_chunks'],
+      '运行时': ['enable_cache', 'debug_mode', 'log_level'],
+    };
+
+    const labels = {
+      chunk_strategy: '切片策略', chunk_size: '切片大小', chunk_overlap: '重叠', min_chunk_size: '最小切片',
+      semantic_threshold: '语义阈值', bm25_top_k: 'BM25 TopK', vector_top_k: '向量 TopK', rrf_k: 'RRF K',
+      embedding_model: 'Embedding 模型', embedding_dim: '向量维度', embedding_mode: 'Embedding 模式', use_faiss: 'FAISS',
+      rerank_top_k: '精排 TopK', rerank_model: '精排模型', noise_threshold: '噪声阈值',
+      llm_mode: 'LLM 模式', llm_api_base: 'API 地址', llm_model: 'LLM 模型', llm_max_tokens: '最大 Tokens',
+      llm_temperature: '温度', confidence_threshold: '置信阈值', max_context_chunks: '最大上下文切片',
+      enable_cache: '缓存', debug_mode: '调试模式', log_level: '日志级别',
+    };
+
+    let html = '';
+    for (const [sec, keys] of Object.entries(sections)) {
+      html += `<div class="config-section"><div class="config-section-title">${sec}</div>`;
+      keys.forEach(k => {
+        let v = data[k];
+        if (typeof v === 'boolean') v = v ? '✓' : '✗';
+        if (v === '' ) v = '(空)';
+        html += `<div class="config-row"><span class="config-key">${labels[k]||k}</span><span class="config-val">${escapeHtml(String(v))}</span></div>`;
+      });
+      html += `</div>`;
+    }
+    el.innerHTML = html;
+  } catch(e) {}
+}
+
+async function loadChunks() {
+  try {
+    const res = await fetch('/api/chunks?limit=50');
+    const data = await res.json();
+    const el = document.getElementById('chunkList');
+
+    if (!data.chunks.length) {
+      el.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px">暂无切片</div>';
+      return;
+    }
+
+    el.innerHTML = data.chunks.map(c => `
+      <div class="chunk-item" onclick="toggleChunkContent(this)">
+        <div class="chunk-meta">
+          <span class="chunk-index">#${c.chunk_index}</span>
+          <span class="chunk-type">${c.structure_type}</span>
+          <span class="chunk-tokens">${c.token_count} tokens</span>
+        </div>
+        <div class="chunk-preview">${escapeHtml(c.content)}</div>
+      </div>
+    `).join('');
+  } catch(e) {}
+}
+
+function toggleChunkContent(el) {
+  const preview = el.querySelector('.chunk-preview');
+  if (preview.style.webkitLineClamp === 'unset') {
+    preview.style.webkitLineClamp = '3';
+  } else {
+    preview.style.webkitLineClamp = 'unset';
+  }
+}
+
+async function loadHistory() {
+  try {
+    const res = await fetch('/api/history');
+    const data = await res.json();
+    const el = document.getElementById('historyList');
+
+    if (!data.history.length) {
+      el.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px">暂无历史</div>';
+      return;
+    }
+
+    el.innerHTML = data.history.map(h => `
+      <div class="history-item" onclick="fillQuestion(${JSON.stringify(h.question)})">
+        <div class="history-q">${escapeHtml(h.question)}</div>
+        <div class="history-a">${escapeHtml(h.answer)}</div>
+        <div class="history-conf">置信度: ${(h.confidence*100).toFixed(0)}%</div>
+      </div>
+    `).join('');
+  } catch(e) {}
+}
+
+async function resetPipeline() {
+  if (!confirm('确认重置流水线? 将清空所有已入库文档。')) return;
+  try {
+    await fetch('/api/reset', { method: 'POST' });
+    document.getElementById('chatMessages').innerHTML = '';
+    document.getElementById('chatEmpty').style.display = 'flex';
+    showToast('流水线已重置', 'info');
+    updateStats(); loadChunks(); loadHistory();
+  } catch(e) { showToast('重置失败', 'error'); }
+}
+
+// ==================== Toast ====================
+function showToast(msg, type = 'info') {
+  const toast = document.getElementById('toast');
+  toast.textContent = msg;
+  toast.className = 'toast toast-' + type + ' show';
+  setTimeout(() => toast.classList.remove('show'), 2500);
+}
+
+// ==================== 初始化 ====================
+updateStats(); loadChunks();
+</script>
+</body>
+</html>

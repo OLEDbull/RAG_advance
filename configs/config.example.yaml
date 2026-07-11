@@ -1,0 +1,98 @@
+# ============================================================
+# RAG 智能问答系统 - 主配置文件
+# ============================================================
+# 所有非敏感配置项集中管理，敏感信息(API Key)通过 .env 或
+# 环境变量注入，优先级: 环境变量 > YAML > 代码默认值。
+# ------------------------------------------------------------
+
+# ========== 项目路径 ==========
+paths:
+  data_dir: data
+  output_dir: output
+  log_dir: logs
+  index_dir: output/index
+
+# ========== 预处理层 ==========
+preprocessing:
+  chunk_strategy: recursive          # 切片策略: recursive / sliding / sentence / semantic
+  chunk_size: 1024                   # 单切片目标字符数(中文约 400-500 字)
+  chunk_overlap: 128                 # 切片间重叠字符数
+  min_chunk_size: 50                 # 最小切片字符数(低于则合并)
+  supported_file_types:              # 支持的文件格式
+    - pdf
+    - docx
+    - md
+    - txt
+    - html
+  extract_tables: true               # 是否提取表格结构
+  extract_headings: true             # 是否提取标题层级
+  # --- 语义切分专用参数(chunk_strategy=semantic 时生效) ---
+  semantic_threshold: 0.5            # 语义相似度阈值(低于此值判定为语义断层)
+  semantic_batch_size: 32            # Embedding 批量计算大小
+
+# ========== 召回层 ==========
+retrieval:
+  bm25_top_k: 20                     # BM25 召回数量
+  vector_top_k: 20                   # 向量检索召回数量
+  rrf_k: 60                          # RRF 融合参数(k 越大,排名差异越平缓)
+  embedding_model: "BAAI/bge-m3"
+  embedding_dim: 1024                # Embedding 向量维度
+  embedding_mode: local              # Embedding 模式: local(SentenceTransformer) / api(远程API)
+  embedding_api_base: ""             # Embedding API 地址(api 模式时填写,如 https://api.siliconflow.cn/v1)
+  use_faiss: true                    # 是否使用 FAISS 加速向量检索
+
+# ========== 精排层 ==========
+reranking:
+  rerank_top_k: 10                   # 精排保留数量
+  rerank_model: "BAAI/bge-reranker-v2-m3"
+  noise_threshold: 0.3               # 噪声过滤阈值(低于此分值的丢弃)
+
+# ========== 生成层 ==========
+# ----------------------------------------------------------------
+# 切换到 API 模式需要同时完成以下 3 步:
+#   1. llm_mode 改为 api
+#   2. llm_api_base 填入 API 地址(OpenAI 兼容)
+#   3. 创建 .env 文件,填入 RAG_LLM_API_KEY
+# 缺少任一项,启动时会抛出 ConfigError 校验失败。
+# ----------------------------------------------------------------
+generation:
+  llm_mode: mock                     # LLM 模式: mock(本地拼接,零配置) / api(调用大模型)
+  llm_api_base: ""                   # API 地址(api 模式时填写,如 https://api.siliconflow.cn/v1)
+  llm_model: ""                      # 模型名称(api 模式时填写,如 Qwen/Qwen2.5-7B-Instruct)
+  llm_max_tokens: 2048               # 最大生成 token 数
+  llm_temperature: 0.3               # 生成温度(低温度保证事实性)
+  confidence_threshold: 0.5          # 置信度阈值(低于则标记低置信)
+  max_context_chunks: 8              # 传入 LLM 的最大切片数
+  # llm_api_key 不在此配置,通过 .env 或环境变量 RAG_LLM_API_KEY 注入
+
+# ========== 评估体系 ==========
+evaluation:
+  eval_sample_size: 50               # 评估样本数
+  eval_metrics:
+    - faithfulness
+    - answer_relevancy
+    - context_precision
+    - context_recall
+    - answer_correctness
+  ablation_variants:
+    - full_pipeline
+    - bm25_only
+    - vector_only
+    - no_rerank
+    - no_metadata
+
+# ========== 日志配置 ==========
+logging:
+  log_level: INFO
+  log_format: "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+  log_to_file: true
+
+# ========== 性能与并发 ==========
+performance:
+  batch_size: 32                     # 批处理大小(Embedding 计算等)
+  request_timeout: 30                # 请求超时(秒)
+
+# ========== 运行时标志 ==========
+runtime:
+  enable_cache: true                 # 是否启用中间结果缓存
+  debug_mode: false                  # 调试模式(输出详细中间结果)
