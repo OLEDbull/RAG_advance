@@ -2,7 +2,18 @@
 
 五级流水线架构的检索增强生成(RAG)系统，支持 Mock 模式零配置运行，可接入硅基流动等 OpenAI 兼容 API。
 
-## 架构
+## 🌟 核心特性
+
+- **五级流水线**: 预处理 → 召回 → 精排 → 生成 → 评估
+- **双模式支持**: Mock 模式零配置运行，API 模式接入真实大模型
+- **Embedding 双模式**: 本地 SentenceTransformer / 远程 API（无需下载模型）
+- **混合检索**: BM25 稀疏检索 + 向量稠密检索 + RRF 融合排序
+- **中文优化**: PDF 乱码清理、中文断行修复、语义切分支持
+- **置信度评估**: 多维度置信度判断，低置信答案自动标记
+- **引用追踪**: 答案引用来源标注，可追溯至原始文档位置
+- **Web 界面**: FastAPI 后端 + 前端页面，支持文件上传与问答
+
+## 🏗️ 架构
 
 ```
 文档输入 → 预处理层 → 召回层 → 精排层 → 生成层 → 评估体系
@@ -11,7 +22,7 @@
          元数据增强
 ```
 
-## 快速开始
+## 🚀 快速开始
 
 ### 1. 安装依赖
 
@@ -71,7 +82,7 @@ python web/app.py
 # 浏览器打开 http://127.0.0.1:8000
 ```
 
-## 配置说明
+## ⚙️ 配置说明
 
 配置优先级(从高到低):
 
@@ -86,7 +97,17 @@ python web/app.py
 | `configs/.env.example` | 环境变量模板 | ✅ |
 | `.env` | 实际环境变量(含 API Key) | ❌ |
 
-## 项目结构
+### 环境变量列表
+
+| 变量名 | 说明 | 默认值 |
+|--------|------|--------|
+| `RAG_LLM_API_KEY` | LLM API 密钥 | 空(必需) |
+| `RAG_LLM_API_BASE` | LLM API 地址 | `https://api.siliconflow.cn/v1` |
+| `RAG_LLM_MODE` | LLM 模式 | `mock` |
+| `RAG_EMBEDDING_MODE` | Embedding 模式 | `local` |
+| `RAG_EMBEDDING_API_BASE` | Embedding API 地址 | `https://api.siliconflow.cn/v1` |
+
+## 📁 项目结构
 
 ```
 RAG_advance/
@@ -118,7 +139,7 @@ RAG_advance/
 └── requirements.txt
 ```
 
-## 切片策略
+## 🔪 切片策略
 
 | 策略 | 说明 |
 |------|------|
@@ -127,14 +148,14 @@ RAG_advance/
 | `sentence` | 句子感知，以句子为最小单元聚合 |
 | `semantic` | 语义切分，基于 Embedding 相似度断层检测，切片内语义高度连贯 |
 
-## Embedding 模式
+## 🧠 Embedding 模式
 
 | 模式 | 说明 | 是否需要下载模型 |
 |------|------|:---:|
 | `local` | 本地 SentenceTransformer 编码 | 是(~2.27GB for bge-m3) |
 | `api` | 调用硅基流动 `/v1/embeddings` API | 否，需联网 |
 
-## 测试
+## 🧪 测试
 
 ```bash
 # 全量测试
@@ -144,7 +165,35 @@ python -m pytest tests/ -v
 python tests/generate_test_report.py
 ```
 
-## 技术栈
+## 🌐 API 接口
+
+启动 Web 服务后，可用以下 REST API：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/stats` | 获取流水线状态 |
+| POST | `/api/ingest/file` | 上传文档入库 |
+| POST | `/api/ingest/text` | 文本入库 |
+| POST | `/api/query` | 查询问答 |
+| GET | `/api/config` | 当前配置 |
+| GET | `/api/chunks` | 已入库切片列表 |
+| POST | `/api/reset` | 重置流水线 |
+| GET | `/api/history` | 查询历史 |
+
+### API 使用示例
+
+```bash
+# 上传文档
+curl -X POST http://127.0.0.1:8000/api/ingest/file \
+  -F "file=@your_document.pdf"
+
+# 查询问答
+curl -X POST http://127.0.0.1:8000/api/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "什么是 RAG？"}'
+```
+
+## 🛠️ 技术栈
 
 - **预处理**: pdfplumber, python-docx, beautifulsoup4
 - **召回**: rank-bm25, sentence-transformers, faiss-cpu
@@ -155,6 +204,17 @@ python tests/generate_test_report.py
 - **Web**: FastAPI, Uvicorn
 - **测试**: pytest
 
-## License
+## 📝 更新日志
+
+### v0.1.0
+- 五级流水线架构完成
+- Mock 模式零配置运行
+- API 模式接入硅基流动
+- Embedding 双模式支持(local/api)
+- Web 界面上线
+- PDF 中文乱码清理优化
+- 中文论文适配(chunk_size=1024)
+
+## 📄 License
 
 MIT

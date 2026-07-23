@@ -16,9 +16,10 @@ LLM 答问生成器
 - API 模式支持 DeepSeek/通义/本地 vLLM 等 OpenAI 兼容接口
 """
 
+import os
 import re
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import List, Optional, Generator
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
@@ -29,18 +30,21 @@ from rag_pipeline.core import (
 # ==================== Prompt 模板 ====================
 
 SYSTEM_PROMPT = (
-    "你是一个严谨的知识问答助手。请基于以下检索到的上下文片段回答用户问题。\n"
-    "要求:\n"
-    "1. 答案必须基于上下文内容,不要编造未提及的信息\n"
-    "2. 如果上下文不足以回答问题,请明确说明'根据现有资料无法回答'\n"
-    "3. 回答要简洁准确,条理清晰\n"
-    "4. 在引用具体信息时,标注来源编号 [1]、[2] 等"
+    "你是一个专业的知识问答助手。请基于以下检索到的上下文片段,综合回答用户问题。\n\n"
+    "回答要求:\n"
+    "1. 综合所有相关上下文片段的信息,组织成连贯、完整的回答\n"
+    "2. 尽可能详细地回答问题,包括定义、原理、特点、应用场景等\n"
+    "3. 如果上下文中有相关信息,请充分利用,不要轻易说'无法回答'\n"
+    "4. 只有当上下文确实完全没有相关内容时,才说明'根据现有资料无法回答'\n"
+    "5. 在引用具体信息时,标注来源编号 [1]、[2] 等\n"
+    "6. 如果多个片段提供了不同角度的信息,请整合呈现\n"
+    "7. 回答使用中文,条理清晰,适当使用列表和分段"
 )
 
 CONTEXT_TEMPLATE = (
-    "以下是检索到的相关上下文片段:\n\n"
+    "以下是检索到的相关上下文片段(按相关性排序):\n\n"
     "{context_block}\n\n"
-    "请基于以上上下文回答以下问题。"
+    "请综合以上上下文信息,详细回答以下问题。"
 )
 
 
@@ -68,6 +72,27 @@ class BaseLLM(ABC):
         """
         ...
 
+    def generate_stream(self, question: str, context_chunks: List[Chunk],
+                        max_tokens: int = 1024,
+                        temperature: float = 0.3) -> Generator[str, None, None]:
+        """
+        流式生成答案(逐 token yield)。
+
+        默认实现:调用 generate() 后一次性 yield 全部结果。
+        子类(如 ApiLLM)可覆写以实现真正的流式输出。
+
+        Args:
+            question: 用户问题
+            context_chunks: 上下文切片
+            max_tokens: 最大生成 token 数
+            temperature: 生成温度
+
+        Yields:
+            生成的文本片段
+        """
+        result = self.generate(question, context_chunks, max_tokens, temperature)
+        yield result
+
     def build_prompt(self, question: str,
                      context_chunks: List[Chunk]) -> str:
         """
@@ -93,9 +118,10 @@ class BaseLLM(ABC):
             source = chunk.metadata.get("source_path", "未知来源")
             page = chunk.metadata.get("page_number", "")
             page_tag = f" (第{page}页)" if page else ""
-            context_parts.append(f"[{i}] (来源: {source}{page_tag})\n{chunk.content}")
+            source_short = os.path.basename(source) if source != "未知来源" else source
+            context_parts.append(f"[{i}] (来源: {source_short}{page_tag})\n{chunk.content}")
 
-        context_block = "\n\n".join(context_parts)
+        context_block = "\n\n---\n\n".join(context_parts)
         prompt = CONTEXT_TEMPLATE.format(context_block=context_block)
         prompt += f"\n\n问题: {question}"
 
@@ -308,6 +334,67 @@ class ApiLLM(BaseLLM):
         except Exception as e:
             raise GenerationError(
                 f"API 调用失败: {question[:50]}",
+                cause=e,
+            ) from e
+
+    def generate_stream(self, question: str, context_chunks: List[Chunk],
+                        max_tokens: int = 1024,
+                        temperature: float = 0.3) -> Generator[str, None, None]:
+        """
+        调用 API 流式生成答案(逐 token yield)。
+
+        利用 OpenAI 兼容 API 的 stream 参数,实现实时流式输出。
+        适用于 SSE 推送场景。
+
+        Args:
+            question: 用户问题
+            context_chunks: 上下文切片
+            max_tokens: 最大生成 token 数
+            temperature: 生成温度
+
+        Yields:
+            生成的文本片段
+
+        Raises:
+            GenerationError: API 调用失败
+        """
+        validate_non_empty(question, "question")
+
+        try:
+            from openai import OpenAI
+
+            prompt = self.build_prompt(question, context_chunks)
+            client = OpenAI(base_url=self.api_base, api_key=self.api_key)
+
+            self.logger.info("调用 API 流式生成: model=%s", self.model)
+
+            stream = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=max_tokens,
+                temperature=temperature,
+                frequency_penalty=0.3,
+                presence_penalty=0.2,
+                stream=True,
+            )
+
+            for chunk in stream:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+
+        except ImportError as e:
+            raise GenerationError(
+                "openai 库未安装,无法使用 API 模式",
+                cause=e,
+            ) from e
+        except GenerationError:
+            raise
+        except Exception as e:
+            raise GenerationError(
+                f"API 流式调用失败: {question[:50]}",
                 cause=e,
             ) from e
 

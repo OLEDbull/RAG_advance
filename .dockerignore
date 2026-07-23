@@ -1,0 +1,81 @@
+# ============================================================
+# RAG 智能问答系统 - Docker 构建忽略文件
+# ============================================================
+# 排除无需进入构建上下文的文件,加速构建并减小镜像体积。
+# ------------------------------------------------------------
+
+# ========== 虚拟环境(容器内使用独立 venv,不需要宿主的) ==========
+.venv/
+venv/
+env/
+ENV/
+
+# ========== Python 缓存与编译产物 ==========
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# ========== 版本控制 ==========
+.git/
+.gitignore
+.gitattributes
+
+# ========== 测试与覆盖率 ==========
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.cover
+
+# ========== 文档与生成产物 ==========
+docs/
+rag-project-guide/
+rag-resume-content/
+*.md
+!README.md
+
+# ========== 运行时输出(通过卷挂载,不入镜像) ==========
+output/
+logs/
+
+# ========== Trae AI 工作文件 ==========
+.trae/
+.trae-html-share-packages/
+.uploads/
+
+# ========== 敏感信息(通过 env_file/环境变量注入) ==========
+.env
+.env.*
+!.env.example
+
+# ========== IDE / 编辑器 ==========
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ========== 操作系统 ==========
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ========== 模型缓存(体积大,运行时按需下载) ==========
+*.bin
+*.pt
+*.pth
+models_cache/
+
+# ========== Docker 自身文件 ==========
+Dockerfile
+docker-compose.yml
+.dockerignore

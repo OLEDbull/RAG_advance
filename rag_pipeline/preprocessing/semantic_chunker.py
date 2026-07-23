@@ -54,7 +54,12 @@ class SemanticChunker:
     ]
 
     # 句子结束符(用于句子感知策略)
-    _SENTENCE_ENDINGS = re.compile(r"[。!?.!?]\s*")
+    # 使用捕获组,使 re.split 保留句末标点,避免内容丢失
+    # 修复:数字后的 ASCII 句号不算句子结束(排除 "2." "3." 等编号列表)
+    # - (?<!\d)[.] : ASCII 句号,前一个字符不是数字(排除编号列表和十进制小数)
+    # - [。!?！？]  : 中文句号、中英文感叹号/问号(始终视为句子结束)
+    # 使用非捕获组 (?:...)+ 使连续标点(如 ".!" "?!")作为一组捕获
+    _SENTENCE_ENDINGS = re.compile(r"((?:(?<!\d)[.]|[。!?！？])+\s*)")
 
     def __init__(self, chunk_size: Optional[int] = None,
                  chunk_overlap: Optional[int] = None,
@@ -199,6 +204,10 @@ class SemanticChunker:
         """
         递归分割内部实现。
 
+        关键修复:
+        1. 仅对非末尾 part 补回分隔符(最后一个 part 在原文中无后续分隔符)
+        2. 递归切分时传入 piece(含分隔符),避免分隔符丢失导致内容缺失
+
         Args:
             text: 待切分文本
             separators: 分隔符列表(从粗到细)
@@ -225,10 +234,16 @@ class SemanticChunker:
         result = []
         current = ""
 
-        for part in parts:
-            # 补回分隔符(保持语义)
-            piece = part + sep if sep else part
-            candidate = current + piece
+        for i, part in enumerate(parts):
+            # 补回分隔符:除最后一个部分外都补回
+            # (最后一个 part 在原文中没有后续分隔符)
+            is_last = (i == len(parts) - 1)
+            piece = part + sep if not is_last else part
+
+            if not piece.strip():
+                continue
+
+            candidate = current + piece if current else piece
 
             if len(candidate) <= self.chunk_size:
                 current = candidate
@@ -236,9 +251,10 @@ class SemanticChunker:
                 # 当前片段已达上限
                 if current.strip():
                     result.append(current.strip())
-                # 若单个 part 已超过 chunk_size,递归用更细的分隔符切分
+                # 若单个 piece 已超过 chunk_size,递归用更细的分隔符切分
+                # 传入 piece(含分隔符)以保留分隔符,避免内容缺失
                 if len(piece) > self.chunk_size:
-                    sub_parts = self._recursive_split_inner(part, remaining_seps)
+                    sub_parts = self._recursive_split_inner(piece, remaining_seps)
                     result.extend(sub_parts)
                     current = ""
                 else:
@@ -251,12 +267,32 @@ class SemanticChunker:
         return result
 
     def _force_split(self, text: str) -> List[str]:
-        """强制按 chunk_size 切分(无分隔符时的兜底)。"""
+        """
+        强制按 chunk_size 切分(无分隔符时的兜底)。
+
+        在硬切位置附近向前查找词边界(空格),避免截断英文单词。
+        对纯中文文本无影响(中文字符本身就是独立单元)。
+        """
         result = []
-        for i in range(0, len(text), self.chunk_size):
-            piece = text[i:i + self.chunk_size]
+        pos = 0
+        while pos < len(text):
+            end = pos + self.chunk_size
+            if end >= len(text):
+                piece = text[pos:]
+                if piece.strip():
+                    result.append(piece.strip())
+                break
+
+            # 在切分点附近向前找词边界
+            boundary = self._find_word_boundary(text, pos, end)
+            if boundary > pos:
+                end = boundary
+
+            piece = text[pos:end]
             if piece.strip():
                 result.append(piece.strip())
+            pos = end
+
         return result
 
     # ==================== 滑动窗口策略 ====================
@@ -265,7 +301,7 @@ class SemanticChunker:
         """
         滑动窗口切分:固定窗口 + 重叠。
 
-        简单高效,但不保证在语义边界断开。
+        在窗口边界处和重叠起始处都查找词边界,避免截断英文单词。
 
         Args:
             text: 待切分文本
@@ -277,17 +313,99 @@ class SemanticChunker:
             return [text.strip()] if text.strip() else []
 
         result = []
-        step = self.chunk_size - self.chunk_overlap
         start = 0
 
         while start < len(text):
             end = start + self.chunk_size
+            if end >= len(text):
+                piece = text[start:]
+                if piece.strip():
+                    result.append(piece.strip())
+                break
+
+            # 在切分点附近向前找词边界(避免截断结尾单词)
+            boundary = self._find_word_boundary(text, start, end)
+            if boundary > start:
+                end = boundary
+
             piece = text[start:end]
             if piece.strip():
                 result.append(piece.strip())
-            start += step
+
+            # 下一步:从当前 end 往回退 overlap 距离
+            next_start = end - self.chunk_overlap
+            if next_start <= start:
+                next_start = end  # 避免死循环
+            else:
+                # 重叠起始位置也向前找词边界(避免截断开头单词)
+                # 从 next_start 向后查找最近的空格(跳过半个单词)
+                adjusted = self._find_next_word_start(text, next_start, end)
+                if adjusted > start:
+                    next_start = adjusted
+
+            start = next_start
 
         return result
+
+    def _find_next_word_start(self, text: str, pos: int, max_pos: int) -> int:
+        """
+        从 pos 位置向后查找下一个单词的起始位置。
+
+        如果 pos 恰好在单词中间,向前跳到下一个空格之后的单词开头。
+        如果 pos 已在空格或非字母位置,直接返回。
+
+        Args:
+            text: 原始文本
+            pos: 起始位置
+            max_pos: 搜索上限
+
+        Returns:
+            调整后的位置
+        """
+        if pos >= len(text):
+            return pos
+
+        # 如果当前位置不是字母,说明不在单词中间,无需调整
+        if not text[pos].isalpha():
+            return pos
+
+        # 当前位置是字母 — 可能在一个单词中间
+        # 向后查找空格
+        for i in range(pos, min(max_pos, len(text))):
+            if text[i] in (' ', '\n', '\t'):
+                # 找到空格,返回空格后的位置
+                return i + 1 if i + 1 < len(text) else i
+
+        return pos  # 找不到空格,保持原位置
+
+    def _find_word_boundary(self, text: str, start: int, end: int) -> int:
+        """
+        在 [end-30, end] 范围内向前查找最后一个词边界位置。
+
+        词边界定义:
+        - 空格、换行、制表符
+        - 字母/数字 与 非字母/数字 的交界处
+
+        Args:
+            text: 原始文本
+            start: 搜索下限(不会低于此位置)
+            end: 初始切分点
+
+        Returns:
+            调整后的切分位置(如果在范围内找到词边界),
+            否则返回 end(无法找到时只能硬切)
+        """
+        search_start = max(start, end - 30)
+        for i in range(end, search_start, -1):
+            ch = text[i] if i < len(text) else ''
+            prev_ch = text[i - 1] if i > 0 else ''
+            # 空白符作为边界
+            if ch in (' ', '\n', '\t'):
+                return i
+            # 字母/数字 → 非字母/数字 的过渡
+            if prev_ch.isalnum() and not ch.isalnum():
+                return i
+        return end
 
     # ==================== 语义切分策略 ====================
 
@@ -457,7 +575,11 @@ class SemanticChunker:
         """
         将文本切分为句子列表。
 
-        保留句子结束符,合并过短碎片。
+        使用捕获组正则,re.split 返回交替的 [文本, 结束符, 文本, ...]。
+        逐段累积,遇到结束符时输出完整句子,确保句末标点不丢失。
+
+        后处理:合并过短或无意义的句子(如 "2." "3." 等编号残留)到相邻句子,
+        避免产生单 token 切片。
 
         Args:
             text: 原始文本
@@ -465,34 +587,97 @@ class SemanticChunker:
         Returns:
             句子列表(含结束符)
         """
-        # 按句子结束符切分,保留结束符
+        # 带捕获组的 split 返回: [文本, 结束符, 文本, 结束符, ..., 文本]
         parts = self._SENTENCE_ENDINGS.split(text)
-        # 重新组合句子与结束符
         sentences = []
         current = ""
         for part in parts:
             current += part
-            # 检查原文中是否有对应的结束符
-            if len(current) > 0 and current[-1] in "。!?.!?":
+            # part 以句末标点开头 → 这是捕获到的结束符,句子完整
+            if part and part[0] in "。!?.!?":
                 sentences.append(current)
                 current = ""
             elif current and len(current) > self.chunk_size:
-                # 过长的无标点段落直接加入
+                # 过长且无句末标点的文本(如代码块、长公式),按预算切分
                 sentences.append(current)
                 current = ""
         if current.strip():
             sentences.append(current)
+
+        # 后处理:合并无意义短句到相邻句子
+        sentences = self._merge_tiny_sentences(sentences)
+
         return [s for s in sentences if s.strip()]
 
+    def _merge_tiny_sentences(self, sentences: List[str]) -> List[str]:
+        """
+        合并过短或无意义的句子到相邻句子。
+
+        判定标准:长度 < 5 且不含任何字母(中英文)。
+        此类片段通常是编号残留(如 "2." "3.")或孤立标点,
+        优先合并到下一个句子(作为前缀),末尾则合并到上一个句子。
+
+        Args:
+            sentences: 原始句子列表
+
+        Returns:
+            合并后的句子列表
+        """
+        if not sentences:
+            return []
+
+        result = []
+        buffer = ""
+        for s in sentences:
+            s = s.strip()
+            if not s:
+                continue
+
+            is_tiny = len(s) < 5 and not any(c.isalpha() for c in s)
+
+            if is_tiny:
+                # 缓存短句,等待合并到下一个句子
+                buffer = buffer + s if buffer else s
+            else:
+                if buffer:
+                    result.append(buffer + s)
+                    buffer = ""
+                else:
+                    result.append(s)
+
+        # 末尾残留的短句合并到最后一个句子
+        if buffer:
+            if result:
+                result[-1] = result[-1] + buffer
+            else:
+                result.append(buffer)
+
+        return result
+
     def _get_overlap_suffix(self, text: str) -> str:
-        """获取切片末尾的重叠文本。"""
+        """
+        获取切片末尾的重叠文本。
+
+        从词边界处开始截取,避免重叠片段以半个单词开头。
+        """
         if not text or self.chunk_overlap <= 0:
             return ""
+
         overlap = text[-self.chunk_overlap:]
-        # 尽量从词边界开始
-        space_idx = overlap.find(" ")
-        if 0 < space_idx < len(overlap) - 1:
-            return overlap[space_idx + 1:]
+
+        # 对英文文本:从第一个空格处开始(跳过可能被截断的半个单词)
+        # 只在 overlap 中有字母时才做此处理(中文不需要)
+        has_alpha = any(c.isalpha() and ord(c) > 127 for c in overlap) or \
+                    any(c.isalpha() and c.isascii() for c in overlap)
+
+        if has_alpha:
+            # 查找第一个空格位置
+            space_idx = overlap.find(' ')
+            if 0 < space_idx < len(overlap) - 1:
+                return overlap[space_idx + 1:]
+            # 没有空格(可能是纯中文或单个长 token),直接返回
+            return overlap
+
         return overlap
 
     # ==================== 小切片合并 ====================
@@ -500,6 +685,9 @@ class SemanticChunker:
     def _merge_small_pieces(self, pieces: List[str]) -> List[str]:
         """
         合并过小的切片:长度低于 min_chunk_size 的与相邻切片合并。
+
+        修复:小切片优先合并到后续大切片(作为前缀),而非单独输出。
+        避免产生 "2." 等无意义的独立切片。
 
         Args:
             pieces: 原始切片列表
@@ -525,12 +713,23 @@ class SemanticChunker:
                     buffer = piece
             else:
                 if buffer:
-                    merged.append(buffer)
+                    # 将小切片合并到当前大切片前面,而非单独输出
+                    combined = buffer + "\n" + piece
+                    if len(combined) <= self.chunk_size:
+                        merged.append(combined)
+                    else:
+                        merged.append(buffer)
+                        merged.append(piece)
                     buffer = ""
-                merged.append(piece)
+                else:
+                    merged.append(piece)
 
+        # 末尾残留的小片段:合并到最后一个切片
         if buffer:
-            merged.append(buffer)
+            if merged and len(merged[-1]) + len(buffer) + 1 <= self.chunk_size:
+                merged[-1] = merged[-1] + "\n" + buffer
+            else:
+                merged.append(buffer)
 
         return merged
 

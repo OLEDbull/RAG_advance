@@ -1,0 +1,64 @@
+# ============================================================
+# RAG 智能问答系统 - Docker Compose 编排
+# ============================================================
+# 启动:
+#   docker-compose up -d --build
+# 查看日志:
+#   docker-compose logs -f rag-server
+# 停止:
+#   docker-compose down
+#
+# 配置说明:
+#   - 敏感信息(API Key)通过 .env 文件或环境变量注入,切勿硬编码
+#   - configs/data/output 通过卷挂载实现配置外置与数据持久化
+# ------------------------------------------------------------
+
+services:
+  rag-server:
+    # 从当前目录 Dockerfile 构建镜像
+    build: .
+    image: rag-server:latest
+    container_name: rag-server
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      # 配置文件外置: 修改 config.yaml 无需重新构建镜像
+      - ./configs:/app/configs
+      # 数据持久化: 入库文档、向量索引、SQLite 数据库
+      - ./data:/app/data
+      # 输出持久化: 索引、日志、评估报告
+      - ./output:/app/output
+
+    environment:
+      # 认证开关: false 关闭认证(开发/内部部署), 生产环境设为 true
+      RAG_AUTH_ENABLED: "false"
+      # LLM 模式: api(调用远程大模型) / mock(本地模拟,无需 API Key)
+      RAG_LLM_MODE: "api"
+      # LLM API Key 占位符: 实际值通过 .env 文件或宿主环境变量覆盖
+      # .env 中定义 RAG_LLM_API_KEY 后此处可省略
+      RAG_LLM_API_KEY: "${RAG_LLM_API_KEY:-your-api-key-here}"
+      # Embedding 模式: api(远程) / local(本地模型) / mock(模拟)
+      RAG_EMBEDDING_MODE: "api"
+
+    # 从 .env 文件加载敏感环境变量(优先级低于上方 environment)
+    env_file:
+      - .env
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
+    # 资源限制(按需调整)
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 1G

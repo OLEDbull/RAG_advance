@@ -152,6 +152,7 @@ class Settings:
     output_dir: str = ""
     log_dir: str = ""
     index_dir: str = ""
+    db_path: str = ""                       # SQLite 数据库路径,默认 index_dir/rag.db
 
     # ========== 预处理层 ==========
     chunk_strategy: str = ""
@@ -177,6 +178,7 @@ class Settings:
     # ========== 精排层 ==========
     rerank_top_k: int = 0
     rerank_model: str = ""
+    rerank_mode: str = "cross-encoder"  # 精排模式: cross-encoder / mock
     noise_threshold: float = 0.0
 
     # ========== 生成层 ==========
@@ -206,6 +208,11 @@ class Settings:
     # ========== 运行时 ==========
     enable_cache: bool = True
     debug_mode: bool = False
+
+    # ========== 缓存 TTL(秒) ==========
+    cache_ttl_response: int = 3600          # L1 语义响应缓存 TTL(1 小时)
+    cache_ttl_embedding: int = 86400        # L2 Embedding 缓存 TTL(24 小时)
+    cache_ttl_retrieval: int = 1800         # L3 检索结果缓存 TTL(30 分钟)
 
     def __post_init__(self) -> None:
         """初始化后处理:环境变量覆盖、路径解析、参数校验。"""
@@ -245,6 +252,13 @@ class Settings:
             p = Path(value)
             if not p.is_absolute():
                 setattr(self, attr, str(Path(self.project_root) / value))
+
+        # db_path: 未显式配置时默认 index_dir/rag.db
+        if not self.db_path:
+            self.db_path = str(Path(self.index_dir) / "rag.db") if self.index_dir else "output/index/rag.db"
+        db_p = Path(self.db_path)
+        if not db_p.is_absolute():
+            self.db_path = str(Path(self.project_root) / self.db_path)
 
     def _validate(self) -> None:
         """
@@ -331,8 +345,26 @@ class Settings:
             errors.append("embedding_model 不能为空")
         if not self.rerank_model:
             errors.append("rerank_model 不能为空")
+        if self.rerank_mode not in ("cross-encoder", "mock", "api"):
+            errors.append(
+                f"rerank_mode 必须为 cross-encoder、mock 或 api, 当前值: {self.rerank_mode}"
+            )
         if not self.log_level:
             errors.append("log_level 不能为空")
+
+        # 缓存 TTL 校验
+        if self.cache_ttl_response <= 0:
+            errors.append(
+                f"cache_ttl_response 必须大于 0, 当前值: {self.cache_ttl_response}"
+            )
+        if self.cache_ttl_embedding <= 0:
+            errors.append(
+                f"cache_ttl_embedding 必须大于 0, 当前值: {self.cache_ttl_embedding}"
+            )
+        if self.cache_ttl_retrieval <= 0:
+            errors.append(
+                f"cache_ttl_retrieval 必须大于 0, 当前值: {self.cache_ttl_retrieval}"
+            )
 
         # API 模式下的额外校验
         if self.llm_mode == "api":
@@ -362,6 +394,9 @@ class Settings:
                          self.log_dir, self.index_dir]:
             if dir_path:
                 Path(dir_path).mkdir(parents=True, exist_ok=True)
+        # 确保数据库文件所在目录存在
+        if self.db_path:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
     def to_dict(self) -> dict:
         """

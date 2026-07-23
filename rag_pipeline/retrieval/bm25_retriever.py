@@ -190,8 +190,18 @@ class BM25Retriever:
         try:
             import jieba
             tokens = list(jieba.cut(text))
-            # 过滤纯空白与单字符标点
-            return [t.strip().lower() for t in tokens if t.strip() and len(t.strip()) > 1]
+            # 过滤纯空白与标点,保留有意义的中文单字(如"网"、"库"等)
+            result = []
+            for t in tokens:
+                t = t.strip().lower()
+                if not t:
+                    continue
+                # 保留:多字符 token,或中文单字
+                if len(t) > 1:
+                    result.append(t)
+                elif len(t) == 1 and '\u4e00' <= t <= '\u9fff':
+                    result.append(t)
+            return result
         except ImportError:
             self.logger.debug("jieba 未安装，使用退化分词")
 

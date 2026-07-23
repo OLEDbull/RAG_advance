@@ -33,6 +33,8 @@ class Document:
         content: 原始文本内容
         metadata: 附加元数据(作者、创建时间等)
         created_at: 入库时间戳
+        updated_at: 最后更新时间戳
+        schema_version: 数据模型版本号(用于向后兼容迁移)
     """
 
     source_path: str
@@ -41,6 +43,8 @@ class Document:
     doc_id: str = field(default_factory=generate_id)
     metadata: Dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    schema_version: int = 2
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为字典。"""
@@ -51,6 +55,8 @@ class Document:
             "content": self.content,
             "metadata": self.metadata,
             "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "schema_version": self.schema_version,
         }
 
 
@@ -69,6 +75,8 @@ class Chunk:
         token_count: 近似 token 数量
         structure_type: 结构类型(heading/paragraph/table/list)
         metadata: 元数据(标题层级、页码、来源等)
+        embedding: 向量化后的嵌入向量(None 表示未向量化)
+        schema_version: 数据模型版本号
     """
 
     content: str
@@ -80,9 +88,11 @@ class Chunk:
     token_count: int = 0
     structure_type: str = "paragraph"
     metadata: Dict[str, Any] = field(default_factory=dict)
+    embedding: Optional[List[float]] = None
+    schema_version: int = 2
 
     def to_dict(self) -> Dict[str, Any]:
-        """序列化为字典。"""
+        """序列化为字典(embedding 字段不序列化,避免过大)。"""
         return {
             "chunk_id": self.chunk_id,
             "doc_id": self.doc_id,
@@ -93,6 +103,8 @@ class Chunk:
             "token_count": self.token_count,
             "structure_type": self.structure_type,
             "metadata": self.metadata,
+            "has_embedding": self.embedding is not None,
+            "schema_version": self.schema_version,
         }
 
     @classmethod
@@ -108,6 +120,8 @@ class Chunk:
             token_count=data.get("token_count", 0),
             structure_type=data.get("structure_type", "paragraph"),
             metadata=data.get("metadata", {}),
+            embedding=data.get("embedding"),
+            schema_version=data.get("schema_version", 2),
         )
 
 
@@ -182,6 +196,8 @@ class GenerationResult:
         query: 原始查询
         retrieved_items: 参与生成的检索结果
         metadata: 附加信息(模型名、耗时等)
+        model_name: 生成使用的 LLM 模型名称
+        schema_version: 数据模型版本号
     """
 
     answer: str = ""
@@ -190,6 +206,8 @@ class GenerationResult:
     query: Optional[Query] = None
     retrieved_items: List[RetrievedItem] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    model_name: str = ""
+    schema_version: int = 2
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为字典。"""
@@ -200,6 +218,8 @@ class GenerationResult:
             "query": self.query.to_dict() if self.query else None,
             "retrieved_items": [item.to_dict() for item in self.retrieved_items],
             "metadata": self.metadata,
+            "model_name": self.model_name,
+            "schema_version": self.schema_version,
         }
 
 
@@ -266,6 +286,8 @@ class PipelineContext:
         metrics: 评估层产出
         stage_timings: 各阶段耗时记录(秒)
         config_snapshot: 运行时配置快照
+        cache_hit: 是否命中缓存
+        trace_id: 链路追踪 ID
     """
 
     query: Optional[Query] = None
@@ -277,6 +299,8 @@ class PipelineContext:
     metrics: Optional[EvaluationMetrics] = None
     stage_timings: Dict[str, float] = field(default_factory=dict)
     config_snapshot: Dict[str, Any] = field(default_factory=dict)
+    cache_hit: bool = False
+    trace_id: str = ""
 
     def record_timing(self, stage: str, seconds: float) -> None:
         """记录某阶段耗时。"""
@@ -293,4 +317,7 @@ class PipelineContext:
             "has_result": self.result is not None,
             "has_metrics": self.metrics is not None,
             "stage_timings": self.stage_timings,
+            "config_snapshot": self.config_snapshot,
+            "cache_hit": self.cache_hit,
+            "trace_id": self.trace_id,
         }

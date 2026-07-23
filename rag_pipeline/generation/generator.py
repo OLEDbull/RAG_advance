@@ -11,8 +11,9 @@
     → ConfidenceJudge.judge()    (多维度置信度评估)
     → GenerationResult (答案 + 引用 + 置信度)
 """
+from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Generator, Dict, Any, Tuple
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
@@ -83,7 +84,16 @@ class Generator:
         try:
             # 截取上下文切片(不超过 max_context_chunks)
             context_items = reranked_items[:self.max_context_chunks]
+
+            # 去重:移除内容高度重复的切片
+            context_items = self._deduplicate_items(context_items)
+
             context_chunks = [item.chunk for item in context_items]
+            self.logger.info(
+                "上下文切片: %d 个(去重后 %d)",
+                min(len(reranked_items), self.max_context_chunks),
+                len(context_chunks),
+            )
 
             # Step 1: LLM 生成答案
             self.logger.info("[1/3] LLM 生成答案...")
@@ -154,6 +164,45 @@ class Generator:
                 cause=e,
             ) from e
 
+    @staticmethod
+    def _deduplicate_items(items: List[RetrievedItem],
+                           similarity_threshold: float = 0.8) -> List[RetrievedItem]:
+        """
+        去除内容高度重复的检索结果。
+
+        基于字符级 Jaccard 相似度判断重复,
+        保留分数较高的那个。
+
+        Args:
+            items: 检索结果列表(已按分数排序)
+            similarity_threshold: 重复判定阈值
+
+        Returns:
+            去重后的列表
+        """
+        if len(items) <= 1:
+            return items
+
+        def _char_set(text: str) -> set:
+            """提取字符集合(用于快速相似度比较)。"""
+            return set(text[:500])  # 只比较前 500 字符,提升效率
+
+        result = [items[0]]
+        prev_chars = _char_set(items[0].chunk.content)
+
+        for item in items[1:]:
+            curr_chars = _char_set(item.chunk.content)
+            # Jaccard 相似度
+            intersection = len(prev_chars & curr_chars)
+            union = len(prev_chars | curr_chars)
+            similarity = intersection / union if union > 0 else 0
+
+            if similarity < similarity_threshold:
+                result.append(item)
+                prev_chars = curr_chars
+
+        return result
+
     def generate_simple(self, query: Query,
                         chunks: List[Chunk]) -> str:
         """
@@ -169,6 +218,83 @@ class Generator:
         answer = self.llm.generate(query.effective_text, chunks,
                                    self.max_tokens, self.temperature)
         return answer
+
+    def generate_stream(self, query: Query,
+                        reranked_items: List[RetrievedItem]
+                        ) -> Generator[Tuple[str, Dict[str, Any]], None, None]:
+        """
+        流式生成:逐 token yield 文本,结束后 yield 元数据。
+
+        产出格式:
+            ("text", {"content": "答案片段"})   — 文本流
+            ("meta", {"citations": [...], ...}) — 完成后的元数据
+
+        Args:
+            query: 查询对象
+            reranked_items: 精排后的候选列表
+
+        Yields:
+            (event_type, payload) 元组
+
+        Raises:
+            GenerationError: 生成失败
+        """
+        if not query or not query.text:
+            raise GenerationError("查询对象或查询文本不能为空")
+
+        try:
+            context_items = reranked_items[:self.max_context_chunks]
+            context_chunks = [item.chunk for item in context_items]
+
+            # Step 1: 流式生成答案
+            full_answer_parts: List[str] = []
+            for text_chunk in self.llm.generate_stream(
+                question=query.effective_text,
+                context_chunks=context_chunks,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+            ):
+                full_answer_parts.append(text_chunk)
+                yield ("text", {"content": text_chunk})
+
+            answer = "".join(full_answer_parts)
+            self.logger.info("流式生成完成: %d 字符", len(answer))
+
+            # Step 2: 引用溯源
+            citation_result = self.citation_tracer.trace(answer, context_chunks)
+            citations = [c.chunk_id for c in citation_result["cited_chunks"]]
+
+            # Step 3: 置信度判断
+            confidence_result = self.confidence_judge.judge(
+                query=query,
+                answer=answer,
+                retrieved_items=context_items,
+                citation_count=citation_result["citation_count"],
+            )
+
+            # yield 元数据
+            yield ("meta", {
+                "answer": answer,
+                "citations": citations,
+                "confidence": confidence_result["confidence"],
+                "is_confident": confidence_result["is_confident"],
+                "confidence_dimensions": confidence_result["dimensions"],
+                "citation_list": self.citation_tracer.get_citation_list(
+                    citation_result["citation_map"]
+                ),
+                "citation_count": citation_result["citation_count"],
+                "citation_coverage": citation_result["coverage_rate"],
+                "context_chunk_count": len(context_chunks),
+                "model_name": self.llm.__class__.__name__,
+            })
+
+        except GenerationError:
+            raise
+        except Exception as e:
+            raise GenerationError(
+                f"流式生成失败: {query.text[:50]}",
+                cause=e,
+            ) from e
 
     @property
     def llm_mode(self) -> str:

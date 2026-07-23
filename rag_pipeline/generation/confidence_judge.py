@@ -34,11 +34,11 @@ class ConfidenceJudge:
         confidence = judge.judge(query, answer, retrieved_items)
     """
 
-    # 低置信度信号词(表示模型不确定)
+    # 低置信度信号词(仅保留明确表示无法回答的表述)
     _UNCERTAINTY_SIGNALS = [
         "无法回答", "无法确定", "不清楚", "不知道",
         "根据现有资料无法", "未检索到", "信息不足",
-        "无法确认", "尚不确定", "可能", "或许", "大概",
+        "无法确认", "尚不确定",
     ]
 
     # 置信度维度权重
@@ -243,8 +243,8 @@ class ConfidenceJudge:
             if signal in answer_lower or signal in answer:
                 signal_count += 1
 
-        # 每个不确定信号扣 0.25
-        score = 1.0 - signal_count * 0.25
+        # 每个不确定信号扣 0.15(避免过度惩罚正常表述)
+        score = 1.0 - signal_count * 0.15
         return max(score, 0.0)
 
     def _score_relevance(self, retrieved_items: List[RetrievedItem]) -> float:

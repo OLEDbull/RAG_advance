@@ -96,3 +96,9 @@ performance:
 runtime:
   enable_cache: true                 # 是否启用中间结果缓存
   debug_mode: false                  # 调试模式(输出详细中间结果)
+
+# ========== 缓存 TTL(秒) ==========
+cache:
+  cache_ttl_response: 3600            # L1 语义响应缓存 TTL(1 小时)
+  cache_ttl_embedding: 86400          # L2 Embedding 缓存 TTL(24 小时)
+  cache_ttl_retrieval: 1800           # L3 检索结果缓存 TTL(30 分钟)

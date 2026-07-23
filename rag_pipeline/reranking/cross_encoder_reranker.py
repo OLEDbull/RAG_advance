@@ -18,6 +18,7 @@
 """
 
 from typing import List, Optional
+import re
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
@@ -46,20 +47,41 @@ class CrossEncoderReranker:
         settings = get_settings()
         self.model_name = model_name or settings.rerank_model
         self.top_k = top_k or settings.rerank_top_k
+        self.rerank_mode = settings.rerank_mode
+        self.api_base = settings.llm_api_base
+        self.api_key = settings.llm_api_key
         self.logger = get_logger(self.__class__.__name__)
 
         # 内部状态
         self._model = None
         self._model_loaded = False
         self._use_mock = False  # 是否降级为 Mock 模式
+        self._use_api = False  # 是否使用 API 模式
+
+        # 如果配置为 mock 模式,直接标记,跳过模型加载
+        if self.rerank_mode == "mock":
+            self._use_mock = True
+            self._model_loaded = True
+            self.logger.info("精排模式: Mock(基于关键词重叠,不加载模型)")
+        elif self.rerank_mode == "api":
+            self._use_api = True
+            self._model_loaded = True
+            self.logger.info("精排模式: API(调用远程重排序服务,不加载模型)")
 
     def _load_model(self) -> None:
         """
         懒加载 Cross-Encoder 模型。
 
         加载失败时自动降级为 Mock 模式(基于关键词重叠)。
+        配置 rerank_mode=mock 时跳过加载。
         """
         if self._model_loaded:
+            return
+
+        # 配置为 mock 模式时直接跳过
+        if self.rerank_mode == "mock":
+            self._use_mock = True
+            self._model_loaded = True
             return
 
         try:
@@ -103,13 +125,16 @@ class CrossEncoderReranker:
 
         self.logger.info(
             "开始重排序: %d 个候选 (模式=%s)",
-            len(items), "mock" if self._use_mock else "cross-encoder",
+            len(items),
+            "mock" if self._use_mock else ("api" if self._use_api else "cross-encoder"),
         )
 
         try:
             # 计算分数
             if self._use_mock:
                 scores = self._mock_score(query, items)
+            elif self._use_api:
+                scores = self._api_score(query, items)
             else:
                 scores = self._cross_encoder_score(query, items)
 
@@ -139,7 +164,7 @@ class CrossEncoderReranker:
             self.logger.info(
                 "重排序完成: 输入 %d 个,输出 %d 个 (模式=%s)",
                 len(items), len(reranked),
-                "mock" if self._use_mock else "cross-encoder",
+                "mock" if self._use_mock else ("api" if self._use_api else "cross-encoder"),
             )
             return reranked
 
@@ -148,6 +173,75 @@ class CrossEncoderReranker:
         except Exception as e:
             raise RerankingError(
                 f"重排序失败: {query.text[:50]}",
+                cause=e,
+            ) from e
+
+    def _api_score(self, query: Query,
+                   items: List[RetrievedItem]) -> List[float]:
+        """
+        使用远程 API 对每个候选打分。
+
+        通过 OpenAI 兼容的 /v1/rerank 接口调用重排序服务。
+        支持 Silicon Flow 等兼容服务。
+
+        Args:
+            query: 查询对象
+            items: 候选列表
+
+        Returns:
+            分数列表(与 items 顺序对应)
+        """
+        try:
+            import httpx
+
+            # 构建请求体
+            documents = [item.chunk.content for item in items]
+            payload = {
+                "model": self.model_name,
+                "query": query.effective_text,
+                "documents": documents,
+                "top_n": len(documents),
+            }
+
+            self.logger.info("API 重排序: %d 个候选, 模型=%s", len(items), self.model_name)
+
+            # 调用 API
+            client = httpx.Client(timeout=60.0)
+            url = f"{self.api_base.rstrip('/')}/rerank"
+            response = client.post(
+                url,
+                json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
+            response.raise_for_status()
+
+            result = response.json()
+
+            # 解析结果
+            # API 返回的 results 按分数降序排列,需要映射回原始顺序
+            scores = [0.0] * len(items)
+            for item in result.get("results", []):
+                index = item.get("index", -1)
+                score = item.get("relevance_score", 0.0)
+                if 0 <= index < len(items):
+                    scores[index] = float(score)
+
+            self.logger.info("API 重排序完成: %d 个分数", len(scores))
+            return scores
+
+        except ImportError as e:
+            raise RerankingError(
+                "httpx 库未安装,无法使用 api 模式",
+                context={"install": "pip install httpx"},
+                cause=e,
+            ) from e
+        except RerankingError:
+            raise
+        except Exception as e:
+            import traceback
+            self.logger.error("API 重排序失败: %s\n%s", query.text[:50], traceback.format_exc())
+            raise RerankingError(
+                f"API 重排序失败: {query.text[:50]}",
                 cause=e,
             ) from e
 
@@ -173,9 +267,13 @@ class CrossEncoderReranker:
     def _mock_score(self, query: Query,
                     items: List[RetrievedItem]) -> List[float]:
         """
-        Mock 打分:基于关键词重叠率与余弦近似。
+        Mock 打分:基于多维度相似度评估。
 
         当 Cross-Encoder 模型不可用时使用,保证流水线可运行。
+        采用三层评分:
+        1. TF-IDF 余弦相似度(语义级)
+        2. 字符级 N-gram 重叠(中文友好)
+        3. 召回层原始分数(融合信号)
 
         Args:
             query: 查询对象
@@ -184,27 +282,61 @@ class CrossEncoderReranker:
         Returns:
             分数列表
         """
-        query_tokens = set(tokenize_simple(query.effective_text))
+        query_text = query.effective_text
+        query_tokens = set(tokenize_simple(query_text))
+        # 字符级 bigram(对中文效果好)
+        query_chars = set(self._char_ngrams(query_text, n=2))
+
         scores = []
 
         for item in items:
-            chunk_tokens = set(tokenize_simple(item.chunk.content))
-            if not query_tokens or not chunk_tokens:
-                scores.append(0.0)
-                continue
+            chunk_text = item.chunk.content
+            chunk_tokens = set(tokenize_simple(chunk_text))
+            chunk_chars = set(self._char_ngrams(chunk_text, n=2))
 
-            # Jaccard 相似度 + 词汇覆盖率
-            overlap = query_tokens & chunk_tokens
-            coverage = len(overlap) / len(query_tokens)
-            jaccard = len(overlap) / len(query_tokens | chunk_tokens)
+            # 维度 1: token 级覆盖率和 Jaccard
+            if query_tokens and chunk_tokens:
+                overlap_t = query_tokens & chunk_tokens
+                coverage = len(overlap_t) / len(query_tokens)
+                jaccard = len(overlap_t) / len(query_tokens | chunk_tokens)
+            else:
+                coverage = 0.0
+                jaccard = 0.0
 
-            # 综合分数(覆盖率权重更高)
-            score = 0.7 * coverage + 0.3 * jaccard
-            # 保留召回层分数的轻微影响
-            score = 0.8 * score + 0.2 * min(item.score, 1.0)
+            # 维度 2: 字符级 bigram 重叠(对中文关键)
+            if query_chars and chunk_chars:
+                overlap_c = query_chars & chunk_chars
+                char_coverage = len(overlap_c) / len(query_chars)
+            else:
+                char_coverage = 0.0
+
+            # 维度 3: 原始子串匹配(精确匹配加分)
+            substring_bonus = 0.0
+            # 提取查询中的连续关键词短语(长度>=3)
+            key_phrases = re.findall(r'[\u4e00-\u9fff]{3,}|[a-zA-Z]{3,}', query_text)
+            for phrase in key_phrases:
+                if phrase.lower() in chunk_text.lower():
+                    substring_bonus += 0.1
+            substring_bonus = min(substring_bonus, 0.3)
+
+            # 综合分数
+            token_score = 0.4 * coverage + 0.2 * jaccard
+            char_score = 0.25 * char_coverage
+            recall_score = 0.15 * min(item.score if item.score else 0.5, 1.0)
+
+            score = token_score + char_score + recall_score + substring_bonus
             scores.append(score)
 
         return scores
+
+    @staticmethod
+    def _char_ngrams(text: str, n: int = 2) -> List[str]:
+        """提取字符级 N-gram(过滤空白和标点)。"""
+        # 只保留中文、英文、数字
+        cleaned = re.sub(r'[^\u4e00-\u9fff a-zA-Z0-9]', '', text)
+        if len(cleaned) < n:
+            return [cleaned] if cleaned else []
+        return [cleaned[i:i + n] for i in range(len(cleaned) - n + 1)]
 
     def _normalize_scores(self, scores: List[float]) -> List[float]:
         """

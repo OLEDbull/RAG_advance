@@ -231,48 +231,94 @@ class MarkdownParser(DocumentParser):
 
 
 class DocxParser(DocumentParser):
-    """DOCX 解析器:提取段落与表格文本。"""
+    """DOCX 解析器:提取段落与表格文本。
+
+    支持普通 DOCX 和宏启用 DOCM 两种格式，两者内部结构一致，
+    仅 Content Type 不同。
+    """
 
     def _parse_content(self, file_path: str) -> str:
-        """解析 DOCX 文件,提取段落与表格内容。"""
+        """解析 DOCX/DOCM 文件,提取段落与表格内容。"""
         try:
             import docx
+            from docx.opc.constants import CONTENT_TYPE as CT
+            from docx.opc.package import OpcPackage
         except ImportError as e:
             raise DocumentParseError(
-                "python-docx 库未安装,无法解析 DOCX 文件",
+                "python-docx 库未安装,无法解析 DOCX/DOCM 文件",
                 cause=e,
             ) from e
 
-        doc = docx.Document(file_path)
-        parts = []
-
-        # 提取段落
-        for para in doc.paragraphs:
-            text = para.text.strip()
-            if text:
-                # 保留标题样式信息(用于后续结构提取)
-                if para.style and para.style.name.startswith("Heading"):
-                    parts.append(text)
+        try:
+            # 尝试普通 DOCX 解析
+            try:
+                doc = docx.Document(file_path)
+            except ValueError as ve:
+                # 如果是宏启用格式，尝试绕过 Content Type 检查
+                if "macroEnabled" in str(ve):
+                    self.logger.warning(
+                        "文件为宏启用格式(.docm),尝试兼容解析: %s", file_path
+                    )
+                    # 手动构建 package，指定正确的 content type
+                    pkg = OpcPackage.open(file_path)
+                    # 设置 document part 的 content type
+                    for part in pkg.parts:
+                        if part.partname.endswith("/document.xml"):
+                            part.content_type = CT.WML_DOCUMENT_MAIN
+                    doc = docx.Document(pkg)
                 else:
-                    parts.append(text)
+                    raise
 
-        # 提取表格
-        for table in doc.tables:
-            for row in table.rows:
-                row_text = " | ".join(cell.text.strip() for cell in row.cells)
-                if row_text.strip(" |"):
-                    parts.append(row_text)
+            parts = []
 
-        return "\n".join(parts)
+            # 提取段落
+            for i, para in enumerate(doc.paragraphs):
+                try:
+                    text = para.text.strip()
+                    if text:
+                        parts.append(text)
+                except Exception as para_e:
+                    self.logger.warning("段落 %d 解析失败,跳过: %s", i, para_e)
+                    continue
+
+            # 提取表格
+            for i, table in enumerate(doc.tables):
+                try:
+                    for row in table.rows:
+                        row_text = " | ".join(cell.text.strip() for cell in row.cells)
+                        if row_text.strip(" |"):
+                            parts.append(row_text)
+                except Exception as table_e:
+                    self.logger.warning("表格 %d 解析失败,跳过: %s", i, table_e)
+                    continue
+
+            result = "\n".join(parts)
+            if not result.strip():
+                raise DocumentParseError("DOCX/DOCM 文件解析后内容为空")
+            return result
+
+        except DocumentParseError:
+            raise
+        except Exception as e:
+            import traceback
+            self.logger.error("DOCX/DOCM 解析失败: %s\n%s", file_path, traceback.format_exc())
+            raise DocumentParseError(
+                f"DOCX/DOCM 文件解析失败: {file_path}",
+                context={"file": file_path},
+                cause=e,
+            ) from e
 
 
 class PdfParser(DocumentParser):
-    """PDF 解析器:提取每页文本,保留页码标记。
+    """PDF 解析器:基于 word 坐标重建文本,修复空格丢失与断行问题。
 
-    对中文 PDF 的后处理:
-    - 清理 pdfplumber 字体映射错误产生的乱码字符
-    - 修复断行导致的词语割裂
-    - 压缩多余空白
+    核心改进:
+    1. 使用 extract_words() 替代 extract_text(),基于字符 x 坐标
+       重建单词间空格,解决 pdfplumber 丢失空格的问题
+    2. 自动检测并处理双栏排版(学术论文常见)
+    3. 修复连字符断行: "communica-\\ntion" → "communication"
+    4. 修复英文断行: 行尾字母 + 行首字母 → 中间加空格
+    5. 保留页码标记,供元数据增强使用
     """
 
     # 常见乱码模式(pdfplumber 字体映射错误)
@@ -288,8 +334,10 @@ class PdfParser(DocumentParser):
 
         处理策略:
         1. 移除 pdfplumber 字体映射错误产生的乱码字符
-        2. 修复断行导致的中文词语割裂
-        3. 压缩多余空白
+        2. 修复连字符断行: word-\\nword → wordword
+        3. 修复中文断行: 中文\\n中文 → 中文中文
+        4. 修复英文断行: 字母\\n字母 → 字母 字母(加空格)
+        5. 压缩多余空白
         """
         import re as _re
 
@@ -297,14 +345,204 @@ class PdfParser(DocumentParser):
         for pattern, replacement in self._NOISE_PATTERNS:
             text = _re.sub(pattern, replacement, text)
 
-        # Step 2: 修复中文断行(行尾中文后跟换行再接中文 → 合并)
+        # Step 2: 修复连字符断行
+        # 匹配: "communica-" + 换行 + "tion" → "communication"
+        text = _re.sub(r"(\w)-\n(\w)", r"\1\2", text)
+
+        # Step 3: 修复中文断行(行尾中文后跟换行再接中文 → 合并)
         text = _re.sub(r"([\u4e00-\u9fff])\n([\u4e00-\u9fff])", r"\1\2", text)
 
-        # Step 3: 压缩多余空白
+        # Step 4: 修复英文断行
+        # 行尾是字母/数字,行首也是字母/数字 → 中间加空格
+        # 但排除句号/问号/感叹号后的正常换行
+        text = _re.sub(r"([a-zA-Z0-9,;:])\n([a-zA-Z])", r"\1 \2", text)
+
+        # Step 5: 压缩多余空白
         text = _re.sub(r"[ \t]+", " ", text)          # 多空格压缩
         text = _re.sub(r"\n{3,}", "\n\n", text)       # 多空行压缩
+        text = _re.sub(r"\n +", "\n", text)            # 行首空格
+        text = _re.sub(r" +\n", "\n", text)            # 行尾空格
 
         return text.strip()
+
+    def _extract_page_text(self, page) -> str:
+        """
+        从单个 PDF 页面提取文本,基于 word 坐标重建空格。
+
+        使用 extract_words() 获取每个单词的位置信息,
+        然后根据相邻单词的 x 坐标差距判断是否需要插入空格。
+
+        相比 extract_text(),这种方法能正确处理:
+        - 单词间距不规则的 PDF
+        - 双栏排版(通过 _detect_columns 分列处理)
+        - 字符间距异常的 PDF
+
+        Args:
+            page: pdfplumber Page 对象
+
+        Returns:
+            提取的页面文本
+        """
+        try:
+            # 获取所有单词及其坐标
+            words = page.extract_words(
+                x_tolerance=2,
+                y_tolerance=3,
+                keep_blank_chars=False,
+                use_text_flow=False,
+                extra_attrs=["size"],
+            )
+        except Exception:
+            # extract_words 失败时回退到 extract_text
+            self.logger.debug("extract_words 失败,回退到 extract_text")
+            return page.extract_text() or ""
+
+        if not words:
+            return ""
+
+        # 检测是否为双栏排版
+        if self._is_two_column(words, page.width):
+            return self._extract_two_column(words, page.width)
+
+        return self._words_to_text(words)
+
+    def _is_two_column(self, words: list, page_width: float) -> bool:
+        """
+        检测页面是否为双栏排版。
+
+        判断逻辑:
+        - 页面中间区域(40%-60% 宽度)几乎没有单词的 x0 坐标
+        - 左栏单词的 x1 大部分 < 页面宽度的 50%
+        - 右栏单词的 x0 大部分 > 页面宽度的 50%
+
+        Args:
+            words: extract_words() 返回的单词列表
+            page_width: 页面宽度
+
+        Returns:
+            True 如果检测到双栏排版
+        """
+        if not words or page_width <= 0:
+            return False
+
+        mid = page_width / 2
+        left_bound = page_width * 0.45
+        right_bound = page_width * 0.55
+
+        # 统计左栏、右栏、中间区域的单词数
+        left_count = sum(1 for w in words if w["x1"] < left_bound)
+        right_count = sum(1 for w in words if w["x0"] > right_bound)
+        mid_count = sum(1 for w in words if left_bound <= w["x0"] <= right_bound)
+
+        total = len(words)
+        if total < 20:
+            return False  # 单词太少,不好判断
+
+        # 中间区域单词占比低 + 两侧都有足够单词
+        mid_ratio = mid_count / total
+        left_ratio = left_count / total
+        right_ratio = right_count / total
+
+        return mid_ratio < 0.08 and left_ratio > 0.3 and right_ratio > 0.3
+
+    def _extract_two_column(self, words: list, page_width: float) -> str:
+        """
+        双栏排版文本提取:分列读取后合并。
+
+        Args:
+            words: 单词列表
+            page_width: 页面宽度
+
+        Returns:
+            左栏 + 右栏合并后的文本
+        """
+        mid = page_width / 2
+
+        left_words = [w for w in words if w["x1"] <= mid]
+        right_words = [w for w in words if w["x0"] > mid]
+
+        left_text = self._words_to_text(left_words)
+        right_text = self._words_to_text(right_words)
+
+        parts = []
+        if left_text.strip():
+            parts.append(left_text.strip())
+        if right_text.strip():
+            parts.append(right_text.strip())
+
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _words_to_text(words: list) -> str:
+        """
+        将单词列表转换为文本,基于坐标重建换行和空格。
+
+        逻辑:
+        1. 按 (top, x0) 排序:从上到下,从左到右
+        2. 相邻单词如果 top 差距 > 行高阈值 → 换行
+        3. 相邻单词如果 x 间距 > 空格阈值 → 插入空格
+
+        Args:
+            words: extract_words() 返回的单词列表
+
+        Returns:
+            重建的文本
+        """
+        if not words:
+            return ""
+
+        # 按行排列:top 坐标相近的归为同一行
+        sorted_words = sorted(words, key=lambda w: (round(w["top"], 1), w["x0"]))
+
+        lines = []
+        current_line = []
+        current_top = None
+        line_height = 12  # 默认行高估算
+
+        # 先估算行高
+        if len(sorted_words) > 1:
+            tops = sorted(set(round(w["top"], 1) for w in sorted_words))
+            if len(tops) > 1:
+                diffs = [tops[i + 1] - tops[i] for i in range(len(tops) - 1) if tops[i + 1] - tops[i] > 2]
+                if diffs:
+                    line_height = sum(diffs) / len(diffs)
+
+        for word in sorted_words:
+            word_top = round(word["top"], 1)
+
+            if current_top is None:
+                current_top = word_top
+                current_line = [word]
+            elif abs(word_top - current_top) > line_height * 0.6:
+                # 新行
+                lines.append(current_line)
+                current_line = [word]
+                current_top = word_top
+            else:
+                current_line.append(word)
+
+        if current_line:
+            lines.append(current_line)
+
+        # 将每行单词拼接为文本
+        text_lines = []
+        for line_words in lines:
+            line_words.sort(key=lambda w: w["x0"])
+            parts = []
+            prev_x1 = None
+
+            for word in line_words:
+                if prev_x1 is not None:
+                    gap = word["x0"] - prev_x1
+                    # 间隙大于 1.5 个字符宽度 → 插入空格
+                    if gap > 1.5:
+                        parts.append(" ")
+                parts.append(word["text"])
+                prev_x1 = word["x1"]
+
+            text_lines.append("".join(parts))
+
+        return "\n".join(text_lines)
 
     def _parse_content(self, file_path: str) -> str:
         """解析 PDF 文件,按页提取文本并清洗。"""
@@ -319,10 +557,11 @@ class PdfParser(DocumentParser):
         parts = []
         with pdfplumber.open(file_path) as pdf:
             for page_num, page in enumerate(pdf.pages, start=1):
-                text = page.extract_text()
-                if text and text.strip():
-                    # 后处理清洗乱码
-                    cleaned = self._clean_text(text.strip())
+                # 使用基于坐标的方法提取文本
+                raw_text = self._extract_page_text(page)
+                if raw_text and raw_text.strip():
+                    # 后处理清洗
+                    cleaned = self._clean_text(raw_text.strip())
                     if cleaned:
                         # 添加页码分隔标记(供元数据增强使用)
                         parts.append(f"[[PAGE:{page_num}]]\n{cleaned}")
@@ -378,6 +617,7 @@ class DocumentParserFactory:
         "md": MarkdownParser,
         "markdown": MarkdownParser,
         "docx": DocxParser,
+        "docm": DocxParser,  # 宏启用 DOCX，使用相同解析器
         "pdf": PdfParser,
         "html": HtmlParser,
         "htm": HtmlParser,

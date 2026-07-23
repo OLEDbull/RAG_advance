@@ -26,6 +26,26 @@
   --sidebar-w: 280px;
   --font: -apple-system, "PingFang SC", "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  --shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+
+/* ---- 亮色主题 ---- */
+:root[data-theme="light"] {
+  --bg: #f5f5f8;
+  --surface: #ffffff;
+  --surface-2: #f0f0f4;
+  --surface-3: #e8e8ec;
+  --border: #d4d4dc;
+  --text: #1a1a2e;
+  --text-muted: #6b6b7b;
+  --brand: #5b4cdb;
+  --brand-soft: #4b3fe3;
+  --brand-light: rgba(91, 76, 219, 0.08);
+  --accent: #00b894;
+  --accent-light: rgba(0, 184, 148, 0.1);
+  --warn: #e67e22;
+  --danger: #e74c3c;
+  --shadow: 0 1px 3px rgba(0,0,0,0.08);
 }
 
 /* ==================== Reset ==================== */
@@ -35,6 +55,10 @@ body { font-family: var(--font); background: var(--bg); color: var(--text); heig
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--border); }
+
+/* 流式输出光标 */
+.stream-cursor { animation: blink 0.8s infinite; color: var(--brand); font-weight: 700; }
+@keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
 
 /* ==================== Layout ==================== */
 .app { display: flex; height: 100vh; }
@@ -138,12 +162,74 @@ textarea.text-input:focus { border-color: var(--brand); }
 .chunk-preview { font-size: 12px; color: var(--text-muted); line-height: 1.5; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .chunk-tokens { font-size: 10px; color: var(--text-muted); margin-top: 4px; }
 
+/* ---- Document Group ---- */
+.doc-group {
+  background: var(--surface-2); border-radius: var(--radius); margin-bottom: 8px;
+  border: 1px solid var(--border); overflow: hidden;
+}
+.doc-group-header {
+  display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  cursor: pointer; transition: background .15s; user-select: none;
+}
+.doc-group-header:hover { background: var(--surface-3); }
+.doc-group-header.expanded { border-bottom: 1px solid var(--border); }
+.doc-group-icon { font-size: 16px; flex-shrink: 0; }
+.doc-group-name { font-size: 13px; font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-group-count {
+  font-size: 11px; padding: 2px 8px; border-radius: 10px;
+  background: var(--brand-light); color: var(--brand); font-weight: 600; flex-shrink: 0;
+}
+.doc-group-toggle { font-size: 10px; color: var(--text-muted); transition: transform .2s; flex-shrink: 0; }
+.doc-group-toggle.expanded { transform: rotate(90deg); }
+.doc-group-body {
+  display: none; padding: 8px; max-height: 400px; overflow-y: auto;
+}
+.doc-group-body.show { display: block; }
+.doc-group-body .chunk-item { background: var(--surface); }
+.doc-group-delete {
+  background: rgba(239, 68, 68, 0.1); color: var(--danger); border: none;
+  border-radius: 4px; padding: 3px 8px; font-size: 11px; cursor: pointer;
+  flex-shrink: 0; transition: all .15s; font-family: var(--font);
+}
+.doc-group-delete:hover { background: rgba(239, 68, 68, 0.25); }
+
 /* ---- Config List ----=== */
 .config-section { margin-bottom: 16px; }
 .config-section-title { font-size: 11px; font-weight: 600; color: var(--brand); margin-bottom: 6px; }
-.config-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 12px; }
+.config-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; font-size: 12px; }
 .config-key { color: var(--text-muted); }
 .config-val { color: var(--text); font-family: var(--mono); font-size: 11px; }
+
+/* ---- Config Editable ---- */
+.config-edit-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; font-size: 12px; gap: 8px; }
+.config-edit-label { color: var(--text-muted); min-width: 100px; flex-shrink: 0; }
+.config-edit-input {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 4px;
+  padding: 4px 8px; color: var(--text); font-size: 12px; font-family: var(--mono);
+  outline: none; transition: border .2s; flex: 1; min-width: 0;
+}
+.config-edit-input:focus { border-color: var(--brand); }
+.config-edit-input[type="number"] { max-width: 100px; }
+.config-edit-select {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 4px;
+  padding: 4px 8px; color: var(--text); font-size: 12px; font-family: var(--mono);
+  outline: none; cursor: pointer; flex: 1;
+}
+.config-edit-select:focus { border-color: var(--brand); }
+.config-edit-toggle {
+  position: relative; width: 36px; height: 20px; background: var(--surface-3);
+  border-radius: 10px; cursor: pointer; transition: background .2s; flex-shrink: 0;
+}
+.config-edit-toggle.on { background: var(--brand); }
+.config-edit-toggle::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+  background: #fff; border-radius: 50%; transition: transform .2s;
+}
+.config-edit-toggle.on::after { transform: translateX(16px); }
+.config-save-bar {
+  display: flex; gap: 8px; margin-top: 16px; padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
 
 /* ==================== Main Area ==================== */
 .main {
@@ -294,9 +380,28 @@ textarea.text-input:focus { border-color: var(--brand); }
 .toast-error { background: var(--danger); color: #fff; }
 .toast-info { background: var(--brand); color: #fff; }
 
+/* ---- Mobile Sidebar Toggle ---- */
+.sidebar-toggle {
+  display: none;
+  width: 40px; height: 40px; border-radius: var(--radius);
+  background: var(--surface-2); border: 1px solid var(--border);
+  cursor: pointer; align-items: center; justify-content: center;
+  font-size: 18px; color: var(--text);
+}
+.sidebar-overlay {
+  display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  background: rgba(0,0,0,0.5); z-index: 99;
+}
+
 /* ---- Responsive ---- */
 @media (max-width: 768px) {
-  .sidebar { display: none; }
+  .sidebar-toggle { display: flex; }
+  .sidebar {
+    position: fixed; top: 0; left: 0; height: 100%; z-index: 100;
+    transform: translateX(-100%); transition: transform .3s ease;
+  }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-overlay.show { display: block; }
   .chat-area { padding: 16px; }
   .dims-grid { grid-template-columns: repeat(3, 1fr); }
 }
@@ -312,7 +417,7 @@ textarea.text-input:focus { border-color: var(--brand); }
         <div class="logo-icon">R</div>
         <div>
           <div class="logo-text">RAG 系统</div>
-          <div class="logo-sub">智能问答 v1.0</div>
+          <div class="logo-sub">智能问答 v2.0</div>
         </div>
       </div>
     </div>
@@ -321,6 +426,7 @@ textarea.text-input:focus { border-color: var(--brand); }
       <div class="tab active" data-tab="docs">文档</div>
       <div class="tab" data-tab="stats">状态</div>
       <div class="tab" data-tab="config">配置</div>
+      <div class="tab" data-tab="monitor">监控</div>
       <div class="tab" data-tab="history">历史</div>
     </div>
 
@@ -345,7 +451,10 @@ textarea.text-input:focus { border-color: var(--brand); }
         </div>
 
         <div style="margin-top:20px">
-          <div class="section-title">已入库切片 (<span id="chunkCount">0</span>)</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+            <div class="section-title" style="margin-bottom:0">已入库文档 (<span id="docCount">0</span> 个文档 / <span id="chunkCount">0</span> 切片)</div>
+            <button class="btn btn-danger btn-sm" onclick="clearChunks()" id="clearChunksBtn" style="font-size:11px;padding:3px 10px">清除切片</button>
+          </div>
           <div id="chunkList"></div>
         </div>
       </div>
@@ -362,6 +471,20 @@ textarea.text-input:focus { border-color: var(--brand); }
         <div id="configContent"></div>
       </div>
 
+      <!-- Tab: 监控 -->
+      <div class="tab-content" id="tab-monitor">
+        <div class="section-title">健康检查</div>
+        <div id="healthContent" style="margin-bottom:16px"></div>
+        <div class="section-title">缓存统计</div>
+        <div id="cacheContent" style="margin-bottom:16px"></div>
+        <div style="display:flex;gap:8px;margin-bottom:16px">
+          <button class="btn btn-secondary btn-sm" onclick="clearCache()" style="flex:1">清空缓存</button>
+          <button class="btn btn-secondary btn-sm" onclick="loadMonitor()" style="flex:1">刷新</button>
+        </div>
+        <div class="section-title">链路追踪</div>
+        <div id="tracesContent"></div>
+      </div>
+
       <!-- Tab: 历史 -->
       <div class="tab-content" id="tab-history">
         <div class="section-title">查询历史</div>
@@ -369,17 +492,22 @@ textarea.text-input:focus { border-color: var(--brand); }
       </div>
     </div>
   </div>
+  <div class="sidebar-overlay" id="sidebarOverlay" onclick="toggleSidebar()"></div>
 
   <!-- ==================== Main ==================== -->
   <div class="main">
     <div class="topbar">
       <div class="topbar-left">
+        <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()">☰</button>
         <div class="topbar-title">智能问答</div>
       </div>
       <div class="topbar-right">
         <div class="status-dot status-idle" id="statusDot"></div>
         <div class="status-text" id="statusText">未就绪</div>
-        <button class="btn btn-secondary btn-sm" onclick="resetPipeline()" style="margin-left:8px">重置</button>
+        <button class="btn btn-secondary btn-sm" onclick="toggleTheme()" id="themeBtn" style="margin-left:8px" title="切换主题">
+          <span id="themeIcon">🌙</span>
+        </button>
+        <button class="btn btn-secondary btn-sm" onclick="resetPipeline()" style="margin-left:4px">重置</button>
       </div>
     </div>
 
@@ -400,6 +528,7 @@ textarea.text-input:focus { border-color: var(--brand); }
     <div class="input-bar">
       <div class="input-row">
         <textarea class="input-field" id="queryInput" placeholder="输入问题,Enter 发送..." rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+        <button class="btn btn-secondary btn-sm" id="streamToggle" onclick="toggleStream()" title="切换流式输出" style="white-space:nowrap;font-size:11px;padding:0 8px">流式</button>
         <button class="send-btn" id="sendBtn" onclick="sendQuery()">
           <svg class="send-icon" viewBox="0 0 24 24"><path d="M2 21l21-9L2 3v7l15 2-15 2v7z"/></svg>
         </button>
@@ -414,6 +543,23 @@ textarea.text-input:focus { border-color: var(--brand); }
 <script>
 // ==================== 全局状态 ====================
 let isQuerying = false;
+let streamMode = false;
+let currentTheme = localStorage.getItem('rag-theme') || 'dark';
+let configEditData = {};
+
+// 初始化主题
+function initTheme() {
+  document.documentElement.setAttribute('data-theme', currentTheme);
+  document.getElementById('themeIcon').textContent = currentTheme === 'dark' ? '🌙' : '☀️';
+}
+initTheme();
+
+function toggleTheme() {
+  currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', currentTheme);
+  document.getElementById('themeIcon').textContent = currentTheme === 'dark' ? '🌙' : '☀️';
+  localStorage.setItem('rag-theme', currentTheme);
+}
 
 // ==================== Tab 切换 ====================
 document.querySelectorAll('.tab').forEach(tab => {
@@ -473,6 +619,22 @@ async function ingestText() {
   } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
 }
 
+// ==================== 流式模式切换 ====================
+function toggleStream() {
+  streamMode = !streamMode;
+  const btn = document.getElementById('streamToggle');
+  if (streamMode) {
+    btn.style.background = 'var(--brand)';
+    btn.style.color = '#fff';
+    btn.style.borderColor = 'var(--brand)';
+  } else {
+    btn.style.background = '';
+    btn.style.color = '';
+    btn.style.borderColor = '';
+  }
+  showToast(streamMode ? '已开启流式输出' : '已关闭流式输出', 'success');
+}
+
 // ==================== 查询 ====================
 function handleKey(e) {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuery(); }
@@ -498,22 +660,90 @@ async function sendQuery() {
   const botMsgId = appendMessage('bot', '', true);
 
   try {
-    const res = await fetch('/api/query', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ question }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      updateBotMessage(botMsgId, data);
-      updateStats(); loadHistory();
+    if (streamMode) {
+      await sendQueryStream(question, botMsgId);
     } else {
-      updateBotMessage(botMsgId, null, data.detail || '查询失败');
+      const res = await fetch('/api/query', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ question }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        updateBotMessage(botMsgId, data);
+        updateStats(); loadHistory();
+      } else {
+        updateBotMessage(botMsgId, null, data.detail || '查询失败');
+      }
     }
   } catch(e) {
     updateBotMessage(botMsgId, null, e.message);
   } finally {
     isQuerying = false;
     document.getElementById('sendBtn').disabled = false;
+  }
+}
+
+// ==================== SSE 流式查询 ====================
+async function sendQueryStream(question, botMsgId) {
+  const el = document.getElementById(botMsgId);
+  if (!el) return;
+
+  let answerText = '';
+  let metaData = null;
+
+  const response = await fetch('/api/query/stream', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ question }),
+  });
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+
+    let eventType = '';
+    for (const line of lines) {
+      if (line.startsWith('event: ')) {
+        eventType = line.slice(7).trim();
+      } else if (line.startsWith('data: ')) {
+        const payload = JSON.parse(line.slice(6));
+        if (eventType === 'text') {
+          answerText += payload.content;
+          el.innerHTML = escapeHtml(answerText).replace(/\n/g, '<br>') + '<span class="stream-cursor">▋</span>';
+          scrollToBottom();
+        } else if (eventType === 'retrieval') {
+          // 可选:显示检索进度
+        } else if (eventType === 'meta') {
+          metaData = payload;
+        } else if (eventType === 'done') {
+          if (metaData) {
+            updateBotMessage(botMsgId, {
+              answer: metaData.answer || answerText,
+              confidence: metaData.confidence || 0,
+              is_confident: metaData.is_confident || false,
+              citations: metaData.citations || [],
+              citation_list: metaData.citation_list || [],
+              confidence_dimensions: metaData.confidence_dimensions || {},
+              retrieved_items: [],
+              metadata: {},
+            });
+          } else {
+            el.innerHTML = escapeHtml(answerText).replace(/\n/g, '<br>');
+          }
+          updateStats(); loadHistory();
+        } else if (eventType === 'error') {
+          updateBotMessage(botMsgId, null, payload.message || '流式查询失败');
+        }
+      }
+    }
   }
 }
 
@@ -599,7 +829,7 @@ function updateBotMessage(bodyId, data, error = null) {
       html += `<div class="retrieved-item">
         <div class="retrieved-item-header">
           <div><span class="retrieved-rank">#${item.rank}</span> <span class="retrieved-source">${item.source}</span></div>
-          <span class="retrieved-score">${item.score.toFixed(4)}</span>
+          <span class="retrieved-score">${(item.score || 0).toFixed(4)}</span>
         </div>
         <div class="retrieved-content">${escapeHtml(item.content)}</div>
       </div>`;
@@ -637,7 +867,6 @@ async function updateStats() {
       dot.className = 'status-dot status-idle';
       txt.textContent = '未就绪';
     }
-    document.getElementById('chunkCount').textContent = data.chunk_count || 0;
   } catch(e) {}
 }
 
@@ -661,63 +890,213 @@ async function loadConfig() {
   try {
     const res = await fetch('/api/config');
     const data = await res.json();
+    configEditData = { ...data };
     const el = document.getElementById('configContent');
 
-    const sections = {
-      '预处理': ['chunk_strategy', 'chunk_size', 'chunk_overlap', 'min_chunk_size', 'semantic_threshold'],
-      '召回': ['bm25_top_k', 'vector_top_k', 'rrf_k', 'embedding_model', 'embedding_dim', 'embedding_mode', 'use_faiss'],
-      '精排': ['rerank_top_k', 'rerank_model', 'noise_threshold'],
-      '生成': ['llm_mode', 'llm_api_base', 'llm_model', 'llm_max_tokens', 'llm_temperature', 'confidence_threshold', 'max_context_chunks'],
-      '运行时': ['enable_cache', 'debug_mode', 'log_level'],
-    };
-
-    const labels = {
-      chunk_strategy: '切片策略', chunk_size: '切片大小', chunk_overlap: '重叠', min_chunk_size: '最小切片',
-      semantic_threshold: '语义阈值', bm25_top_k: 'BM25 TopK', vector_top_k: '向量 TopK', rrf_k: 'RRF K',
-      embedding_model: 'Embedding 模型', embedding_dim: '向量维度', embedding_mode: 'Embedding 模式', use_faiss: 'FAISS',
-      rerank_top_k: '精排 TopK', rerank_model: '精排模型', noise_threshold: '噪声阈值',
-      llm_mode: 'LLM 模式', llm_api_base: 'API 地址', llm_model: 'LLM 模型', llm_max_tokens: '最大 Tokens',
-      llm_temperature: '温度', confidence_threshold: '置信阈值', max_context_chunks: '最大上下文切片',
-      enable_cache: '缓存', debug_mode: '调试模式', log_level: '日志级别',
+    // 配置字段定义: key → [标签, 类型, 选项?]
+    const fields = {
+      '预处理': [
+        ['chunk_strategy', '切片策略', 'select', ['recursive', 'sliding', 'sentence', 'semantic']],
+        ['chunk_size', '切片大小', 'number', null],
+        ['chunk_overlap', '重叠', 'number', null],
+        ['min_chunk_size', '最小切片', 'number', null],
+        ['semantic_threshold', '语义阈值', 'number', null],
+        ['semantic_batch_size', '语义批量', 'number', null],
+        ['extract_tables', '提取表格', 'bool', null],
+        ['extract_headings', '提取标题', 'bool', null],
+      ],
+      '召回': [
+        ['bm25_top_k', 'BM25 TopK', 'number', null],
+        ['vector_top_k', '向量 TopK', 'number', null],
+        ['rrf_k', 'RRF K', 'number', null],
+        ['embedding_model', 'Embedding 模型', 'text', null],
+        ['embedding_dim', '向量维度', 'number', null],
+        ['embedding_mode', 'Embedding 模式', 'select', ['local', 'api', 'mock']],
+        ['embedding_api_base', 'Embedding API 地址', 'text', null],
+        ['use_faiss', 'FAISS', 'bool', null],
+      ],
+      '精排': [
+        ['rerank_top_k', '精排 TopK', 'number', null],
+        ['rerank_model', '精排模型', 'text', null],
+        ['rerank_mode', '精排模式', 'select', ['mock', 'cross-encoder']],
+        ['noise_threshold', '噪声阈值', 'number', null],
+      ],
+      '生成': [
+        ['llm_mode', 'LLM 模式', 'select', ['mock', 'api']],
+        ['llm_api_base', 'API 地址', 'text', null],
+        ['llm_model', 'LLM 模型', 'text', null],
+        ['llm_max_tokens', '最大 Tokens', 'number', null],
+        ['llm_temperature', '温度', 'number', null],
+        ['confidence_threshold', '置信阈值', 'number', null],
+        ['max_context_chunks', '最大上下文切片', 'number', null],
+      ],
+      '运行时': [
+        ['enable_cache', '缓存', 'bool', null],
+        ['debug_mode', '调试模式', 'bool', null],
+        ['log_level', '日志级别', 'select', ['DEBUG', 'INFO', 'WARNING', 'ERROR']],
+      ],
     };
 
     let html = '';
-    for (const [sec, keys] of Object.entries(sections)) {
-      html += `<div class="config-section"><div class="config-section-title">${sec}</div>`;
-      keys.forEach(k => {
-        let v = data[k];
-        if (typeof v === 'boolean') v = v ? '✓' : '✗';
-        if (v === '' ) v = '(空)';
-        html += `<div class="config-row"><span class="config-key">${labels[k]||k}</span><span class="config-val">${escapeHtml(String(v))}</span></div>`;
+    for (const [sectionName, sectionFields] of Object.entries(fields)) {
+      html += `<div class="config-section"><div class="config-section-title">${sectionName}</div>`;
+      sectionFields.forEach(([key, label, type, options]) => {
+        const val = configEditData[key];
+        if (type === 'bool') {
+          const isOn = val === true || val === '✓';
+          html += `<div class="config-edit-row">
+            <span class="config-edit-label">${label}</span>
+            <div class="config-edit-toggle ${isOn ? 'on' : ''}" id="cfg-${key}" onclick="toggleConfigBool('${key}')"></div>
+          </div>`;
+        } else if (type === 'select') {
+          html += `<div class="config-edit-row">
+            <span class="config-edit-label">${label}</span>
+            <select class="config-edit-select" id="cfg-${key}" onchange="updateConfigField('${key}', this.value)">
+              ${options.map(o => `<option value="${o}" ${val === o ? 'selected' : ''}>${o}</option>`).join('')}
+            </select>
+          </div>`;
+        } else if (type === 'number') {
+          html += `<div class="config-edit-row">
+            <span class="config-edit-label">${label}</span>
+            <input class="config-edit-input" type="number" id="cfg-${key}" value="${val ?? 0}" onchange="updateConfigField('${key}', parseFloat(this.value))">
+          </div>`;
+        } else {
+          const displayVal = val === '' || val == null ? '' : String(val);
+          html += `<div class="config-edit-row">
+            <span class="config-edit-label">${label}</span>
+            <input class="config-edit-input" type="text" id="cfg-${key}" value="${escapeHtml(displayVal)}" onchange="updateConfigField('${key}', this.value)">
+          </div>`;
+        }
       });
       html += `</div>`;
     }
+
+    // 保存按钮
+    html += `<div class="config-save-bar">
+      <button class="btn btn-primary btn-sm" onclick="saveConfig()" style="flex:1">💾 保存配置</button>
+      <button class="btn btn-secondary btn-sm" onclick="loadConfig()">↻ 重新加载</button>
+    </div>`;
+
     el.innerHTML = html;
-  } catch(e) {}
+  } catch(e) { showToast('加载配置失败: ' + e.message, 'error'); }
+}
+
+function toggleConfigBool(key) {
+  const el = document.getElementById('cfg-' + key);
+  const isOn = el.classList.contains('on');
+  el.classList.toggle('on');
+  configEditData[key] = !isOn;
+}
+
+function updateConfigField(key, value) {
+  configEditData[key] = value;
+}
+
+async function saveConfig() {
+  // 只发送可编辑字段,过滤掉不可编辑的(如 llm_api_key, project_root 等)
+  const editableKeys = new Set([
+    'chunk_strategy', 'chunk_size', 'chunk_overlap', 'min_chunk_size',
+    'semantic_threshold', 'semantic_batch_size', 'extract_tables', 'extract_headings',
+    'bm25_top_k', 'vector_top_k', 'rrf_k', 'embedding_model', 'embedding_dim',
+    'embedding_mode', 'embedding_api_base', 'use_faiss',
+    'rerank_top_k', 'rerank_model', 'rerank_mode', 'noise_threshold',
+    'llm_mode', 'llm_api_base', 'llm_model', 'llm_max_tokens', 'llm_temperature',
+    'confidence_threshold', 'max_context_chunks',
+    'enable_cache', 'debug_mode', 'log_level',
+  ]);
+
+  const updates = {};
+  for (const [key, value] of Object.entries(configEditData)) {
+    if (editableKeys.has(key)) {
+      updates[key] = value;
+    }
+  }
+
+  showToast('正在保存配置...', 'info');
+  try {
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ updates }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`配置已保存 (${data.updated_keys.length} 项), 流水线已重置`, 'success');
+      updateStats(); loadChunks();
+    } else {
+      showToast('保存失败: ' + (data.detail || '未知错误'), 'error');
+    }
+  } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
 }
 
 async function loadChunks() {
   try {
-    const res = await fetch('/api/chunks?limit=50');
+    const res = await fetch('/api/chunks/grouped');
     const data = await res.json();
     const el = document.getElementById('chunkList');
 
-    if (!data.chunks.length) {
+    // 更新计数
+    document.getElementById('chunkCount').textContent = data.total_chunks || 0;
+    document.getElementById('docCount').textContent = data.total_documents || 0;
+
+    if (!data.documents || !data.documents.length) {
       el.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px">暂无切片</div>';
       return;
     }
 
-    el.innerHTML = data.chunks.map(c => `
-      <div class="chunk-item" onclick="toggleChunkContent(this)">
-        <div class="chunk-meta">
-          <span class="chunk-index">#${c.chunk_index}</span>
-          <span class="chunk-type">${c.structure_type}</span>
-          <span class="chunk-tokens">${c.token_count} tokens</span>
+    // 文件类型图标映射
+    const fileIcons = {
+      'pdf': '📄', 'docx': '📝', 'docm': '📝',
+      'md': '📋', 'txt': '📃', 'html': '🌐',
+    };
+
+    el.innerHTML = data.documents.map((doc, docIdx) => {
+      const icon = fileIcons[doc.file_type] || '📄';
+      const safeSource = doc.source.replace(/'/g, "\\'").replace(/"/g, '&quot;');
+      return `
+        <div class="doc-group" id="doc-${docIdx}">
+          <div class="doc-group-header" onclick="toggleDocGroup(${docIdx})">
+            <span class="doc-group-icon">${icon}</span>
+            <span class="doc-group-name" title="${escapeHtml(doc.source)}">${escapeHtml(doc.filename)}</span>
+            <span class="doc-group-count">${doc.chunk_count} 切片</span>
+            <button class="doc-group-delete" onclick="event.stopPropagation(); clearDocumentChunks('${safeSource}', '${escapeHtml(doc.filename)}')" title="删除此文档的切片">删除</button>
+            <span class="doc-group-toggle" id="doc-toggle-${docIdx}">▶</span>
+          </div>
+          <div class="doc-group-body" id="doc-body-${docIdx}">
+            ${doc.chunks.map(c => `
+              <div class="chunk-item" onclick="toggleChunkContent(this)">
+                <div class="chunk-meta">
+                  <span class="chunk-index">#${c.chunk_index}</span>
+                  <span class="chunk-type">${c.structure_type}</span>
+                  <span class="chunk-tokens">${c.token_count} tokens</span>
+                </div>
+                <div class="chunk-preview">${escapeHtml(c.content)}</div>
+              </div>
+            `).join('')}
+          </div>
         </div>
-        <div class="chunk-preview">${escapeHtml(c.content)}</div>
-      </div>
-    `).join('');
-  } catch(e) {}
+      `;
+    }).join('');
+  } catch(e) {
+    console.error('loadChunks error:', e);
+  }
+}
+
+function toggleDocGroup(idx) {
+  const body = document.getElementById('doc-body-' + idx);
+  const toggle = document.getElementById('doc-toggle-' + idx);
+  const header = body.previousElementSibling;
+  if (body.classList.contains('show')) {
+    body.classList.remove('show');
+    toggle.classList.remove('expanded');
+    toggle.textContent = '▶';
+    header.classList.remove('expanded');
+  } else {
+    body.classList.add('show');
+    toggle.classList.add('expanded');
+    toggle.textContent = '▼';
+    header.classList.add('expanded');
+  }
 }
 
 function toggleChunkContent(el) {
@@ -727,6 +1106,34 @@ function toggleChunkContent(el) {
   } else {
     preview.style.webkitLineClamp = 'unset';
   }
+}
+
+async function clearDocumentChunks(source, filename) {
+  if (!confirm(`确认删除文档「${filename}」的所有切片?\n其他文档的切片将保留。`)) return;
+  try {
+    const res = await fetch('/api/chunks/clear?source=' + encodeURIComponent(source), { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(data.message, 'success');
+      updateStats(); loadChunks();
+    } else {
+      showToast('删除失败: ' + (data.detail || '未知错误'), 'error');
+    }
+  } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
+}
+
+async function clearChunks() {
+  if (!confirm('确认清除所有已入库切片? 清除后可重新上传文档进行切片。')) return;
+  try {
+    const res = await fetch('/api/chunks/clear', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`已清除 ${data.cleared_count} 个切片`, 'success');
+      updateStats(); loadChunks();
+    } else {
+      showToast('清除失败: ' + (data.detail || '未知错误'), 'error');
+    }
+  } catch(e) { showToast('网络错误: ' + e.message, 'error'); }
 }
 
 async function loadHistory() {
@@ -767,6 +1174,126 @@ function showToast(msg, type = 'info') {
   toast.textContent = msg;
   toast.className = 'toast toast-' + type + ' show';
   setTimeout(() => toast.classList.remove('show'), 2500);
+}
+
+// ==================== 监控面板 ====================
+async function loadMonitor() {
+  await Promise.all([loadHealth(), loadCacheStats(), loadTraces()]);
+}
+
+async function loadHealth() {
+  try {
+    const res = await fetch('/api/health');
+    const data = await res.json();
+    const el = document.getElementById('healthContent');
+    if (!el) return;
+    const health = data.health || {};
+    const checks = health.checks || {};
+    let html = '<div style="font-size:12px;line-height:1.8">';
+    html += `<div style="font-weight:600;margin-bottom:6px">服务状态: <span style="color:${data.status==='ok'?'var(--accent)':'var(--danger)'}">${data.status || 'unknown'}</span></div>`;
+    for (const [name, info] of Object.entries(checks)) {
+      const color = info.status === 'up' ? 'var(--accent)' : info.status === 'down' ? 'var(--danger)' : 'var(--warn)';
+      const icon = info.status === 'up' ? '✓' : info.status === 'down' ? '✗' : '?';
+      html += `<div style="display:flex;align-items:center;gap:6px"><span style="color:${color};font-weight:700">${icon}</span> <span>${name}</span> <span style="color:var(--text-muted);font-size:11px">${info.detail || ''}</span></div>`;
+    }
+    if (!Object.keys(checks).length) html += '<div style="color:var(--text-muted)">暂无健康检查数据</div>';
+    html += '</div>';
+    el.innerHTML = html;
+  } catch(e) {
+    const el = document.getElementById('healthContent');
+    if (el) el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">加载失败</div>';
+  }
+}
+
+async function loadCacheStats() {
+  try {
+    const res = await fetch('/api/cache/stats');
+    const data = await res.json();
+    const el = document.getElementById('cacheContent');
+    if (!el) return;
+    if (!data.enabled && data.enabled !== undefined) {
+      el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">缓存未启用</div>';
+      return;
+    }
+    const summary = data.summary || {};
+    const levels = ['L1_response', 'L2_embedding', 'L3_retrieval'];
+    const labels = { L1_response: 'L1 响应缓存', L2_embedding: 'L2 Embedding缓存', L3_retrieval: 'L3 检索缓存' };
+    let html = '<div style="font-size:12px;line-height:1.8">';
+    html += `<div style="margin-bottom:6px">总命中率: <span style="color:var(--accent);font-weight:600">${(summary.total_hit_rate || 0).toFixed(1)}%</span> | 总条目: ${summary.total_size || 0}</div>`;
+    for (const lv of levels) {
+      const s = data[lv] || {};
+      const rate = (s.hit_rate || 0).toFixed(1);
+      html += `<div style="display:flex;justify-content:space-between;padding:2px 0;border-bottom:1px solid var(--border)">`;
+      html += `<span>${labels[lv]}</span><span style="color:var(--text-muted)">${s.size || 0} 条 | 命中 ${s.hits || 0} | 未中 ${s.misses || 0} | ${rate}%</span>`;
+      html += `</div>`;
+    }
+    html += '</div>';
+    el.innerHTML = html;
+  } catch(e) {
+    const el = document.getElementById('cacheContent');
+    if (el) el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">加载失败</div>';
+  }
+}
+
+async function loadTraces() {
+  try {
+    const res = await fetch('/api/traces?limit=20');
+    const data = await res.json();
+    const el = document.getElementById('tracesContent');
+    if (!el) return;
+    if (!data.enabled) {
+      el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">追踪未启用</div>';
+      return;
+    }
+    const traces = data.traces || [];
+    if (!traces.length) {
+      el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">暂无追踪记录</div>';
+      return;
+    }
+    let html = '<div style="font-size:11px;line-height:1.6">';
+    traces.slice(0, 10).forEach(t => {
+      const dur = t.duration_ms ? `${t.duration_ms.toFixed(1)}ms` : '-';
+      const status = t.status === 'error' ? 'var(--danger)' : 'var(--accent)';
+      html += `<div style="padding:4px 0;border-bottom:1px solid var(--border)">`;
+      html += `<div style="display:flex;justify-content:space-between">`;
+      html += `<span style="font-weight:600;color:${status}">${t.name || 'trace'}</span>`;
+      html += `<span style="color:var(--text-muted)">${dur}</span>`;
+      html += `</div>`;
+      if (t.attributes) {
+        const attrs = Object.entries(t.attributes).slice(0, 3);
+        attrs.forEach(([k, v]) => {
+          html += `<div style="color:var(--text-muted);font-size:10px;padding-left:8px">${k}: ${String(v).slice(0, 50)}</div>`;
+        });
+      }
+      html += `</div>`;
+    });
+    html += '</div>';
+    el.innerHTML = html;
+  } catch(e) {
+    const el = document.getElementById('tracesContent');
+    if (el) el.innerHTML = '<div style="color:var(--text-muted);font-size:12px">加载失败</div>';
+  }
+}
+
+async function clearCache() {
+  try {
+    const res = await fetch('/api/cache/clear', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      showToast('缓存已清空', 'success');
+      loadCacheStats();
+    } else {
+      showToast('清空失败: ' + (data.detail || ''), 'error');
+    }
+  } catch(e) {
+    showToast('网络错误: ' + e.message, 'error');
+  }
+}
+
+// ==================== 移动端侧边栏 ====================
+function toggleSidebar() {
+  document.querySelector('.sidebar').classList.toggle('open');
+  document.getElementById('sidebarOverlay').classList.toggle('show');
 }
 
 // ==================== 初始化 ====================
