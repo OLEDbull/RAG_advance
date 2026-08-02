@@ -19,10 +19,14 @@ Embedding 编码器抽象层
 
 import numpy as np
 from abc import ABC, abstractmethod
-from typing import List
+from typing import List, Optional, Tuple
 
 from rag_pipeline.config import get_settings, get_logger
-from rag_pipeline.core import RetrievalError
+from rag_pipeline.core import RetrievalError, EmbeddingError, stage_error
+from rag_pipeline.core.retry import retry_with_backoff, OPENAI_RETRYABLE
+from rag_pipeline.core.cache_utils import TTLCache
+from rag_pipeline.core.utils import l2_normalize, compute_hash
+from rag_pipeline.core.api_client import ApiConfig, ManagedClient
 
 
 # ==================== 抽象基类 ====================
@@ -86,8 +90,20 @@ class LocalEmbedder(BaseEmbedder):
         if self._loaded:
             return
 
-        try:
-            from sentence_transformers import SentenceTransformer
+        with stage_error(
+            EmbeddingError,
+            f"本地 Embedding 模型加载: {self.model_name}",
+            logger=self.logger,
+        ):
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as e:
+                raise EmbeddingError(
+                    "sentence-transformers 未安装,无法使用 local 模式",
+                    context={"install": "pip install sentence-transformers"},
+                    cause=e,
+                ) from e
+
             self.logger.info("加载本地 Embedding 模型: %s", self.model_name)
             self._model = SentenceTransformer(self.model_name)
             # 更新实际维度(兼容新旧版本 API)
@@ -100,17 +116,6 @@ class LocalEmbedder(BaseEmbedder):
             self.logger.info(
                 "本地模型加载成功,向量维度: %d", self._dimension,
             )
-        except ImportError as e:
-            raise RetrievalError(
-                "sentence-transformers 未安装,无法使用 local 模式",
-                context={"install": "pip install sentence-transformers"},
-                cause=e,
-            ) from e
-        except Exception as e:
-            raise RetrievalError(
-                f"本地 Embedding 模型加载失败: {self.model_name}",
-                cause=e,
-            ) from e
 
     def encode(self, texts: List[str], batch_size: int = 32,
                normalize: bool = True) -> np.ndarray:
@@ -146,9 +151,14 @@ class ApiEmbedder(BaseEmbedder):
         super().__init__()
         settings = get_settings()
         self.api_base = api_base or settings.embedding_api_base
-        self.api_key = api_key or settings.llm_api_key  # 复用 LLM 的 API Key
+        # 优先使用独立的 embedding_api_key,为空时回退到 llm_api_key
+        self.api_key = api_key or settings.embedding_api_key or settings.llm_api_key
         self.model = model or settings.embedding_model
         self._dimension = dimension or settings.embedding_dim
+
+        # 单条文本编码缓存(查询向量缓存),避免相同查询重复调用 API
+        # 仅缓存单条文本(查询),批量编码(文档入库)不缓存
+        self._encode_cache = TTLCache(ttl=300, max_entries=2000)
 
         if not self.api_base or not self.api_key:
             raise RetrievalError(
@@ -160,29 +170,74 @@ class ApiEmbedder(BaseEmbedder):
                 },
             )
 
+        # 使用托管式客户端(延迟创建 + 安全释放)
+        api_config = ApiConfig(
+            api_base=self.api_base,
+            api_key=self.api_key,
+            model=self.model,
+            timeout=settings.request_timeout or 60,
+        )
+        self._managed_client = ManagedClient(api_config)
+
+    def _get_client(self):
+        """获取复用的 OpenAI 客户端(委托给 ManagedClient)。"""
+        return self._managed_client.get()
+
+    def _get_cached_encode(self, text: str, normalize: bool) -> Optional[np.ndarray]:
+        """从缓存获取单条文本编码结果(命中且未过期时返回向量副本)。"""
+        if not normalize:
+            return None
+        return self._encode_cache.get(text)
+
+    def _set_cached_encode(self, text: str, vec: np.ndarray, normalize: bool) -> None:
+        """缓存单条文本编码结果。"""
+        if not normalize:
+            return
+        self._encode_cache.set(text, vec)
+
     def encode(self, texts: List[str], batch_size: int = 32,
                normalize: bool = True) -> np.ndarray:
-        """通过 API 编码文本列表,支持分批请求。"""
-        try:
-            from openai import OpenAI
+        """通过 API 编码文本列表,支持分批请求、重试和降级。"""
+        with stage_error(
+            EmbeddingError,
+            "API Embedding 编码",
+            context={"model": self.model, "text_count": len(texts)},
+            logger=self.logger,
+        ):
+            if not texts:
+                return np.array([], dtype=np.float32).reshape(0, self._dimension)
 
-            client = OpenAI(
-                base_url=self.api_base,
-                api_key=self.api_key,
-            )
+            # 单条文本(查询编码)走缓存,避免相同查询重复调用 API
+            if len(texts) == 1:
+                cached = self._get_cached_encode(texts[0], normalize)
+                if cached is not None:
+                    self.logger.debug("API Embedding 缓存命中: '%s'", texts[0][:30])
+                    return cached.reshape(1, -1)
+
+            try:
+                client = self._get_client()
+            except ImportError as e:
+                raise EmbeddingError(
+                    "openai 库未安装,无法使用 api 模式",
+                    context={"install": "pip install openai"},
+                    cause=e,
+                ) from e
 
             self.logger.info("API Embedding 编码: %d 个文本, 模型=%s", len(texts), self.model)
 
             all_embeddings: List[List[float]] = []
             for i in range(0, len(texts), batch_size):
                 batch = texts[i:i + batch_size]
-                response = client.embeddings.create(
-                    model=self.model,
-                    input=batch,
-                    encoding_format="float",
+                # 带重试的 API 调用(仅对网络/限流异常重试)
+                batch_vecs = retry_with_backoff(
+                    lambda b=batch: client.embeddings.create(
+                        model=self.model,
+                        input=b,
+                        encoding_format="float",
+                    ),
+                    retryable_exceptions=OPENAI_RETRYABLE,
                 )
-                batch_vecs = [item.embedding for item in response.data]
-                all_embeddings.extend(batch_vecs)
+                all_embeddings.extend([item.embedding for item in batch_vecs.data])
 
             vectors = np.array(all_embeddings, dtype=np.float32)
 
@@ -197,26 +252,20 @@ class ApiEmbedder(BaseEmbedder):
 
             # L2 归一化(Silicon Flow API 不保证返回归一化向量)
             if normalize:
-                norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-                norms = np.where(norms == 0, 1, norms)  # 避免除零
-                vectors = vectors / norms
+                vectors = l2_normalize(vectors)
 
             self.logger.info("API Embedding 编码完成: %d 个向量", len(vectors))
+
+            # 单条文本(查询编码)写入缓存
+            if len(texts) == 1:
+                self._set_cached_encode(texts[0], vectors[0], normalize)
+
             return vectors
 
-        except ImportError as e:
-            raise RetrievalError(
-                "openai 库未安装,无法使用 api 模式",
-                context={"install": "pip install openai"},
-                cause=e,
-            ) from e
-        except RetrievalError:
-            raise
-        except Exception as e:
-            raise RetrievalError(
-                f"API Embedding 调用失败: {texts[0][:50] if texts else '(空)'}",
-                cause=e,
-            ) from e
+    def close(self):
+        """释放客户端资源。"""
+        self._managed_client.close()
+        self._encode_cache.clear()
 
     def get_dimension(self) -> int:
         """返回向量维度(来自配置)。"""
@@ -245,18 +294,16 @@ class MockEmbedder(BaseEmbedder):
     def encode(self, texts: List[str], batch_size: int = 32,
                normalize: bool = True) -> np.ndarray:
         """基于 MD5 哈希生成确定性向量。"""
-        import hashlib
-
         vectors = np.zeros((len(texts), self._dimension), dtype=np.float32)
         for i, text in enumerate(texts):
-            h = hashlib.md5(text.encode("utf-8")).digest()
+            # compute_hash 返回十六进制字符串,转回原始字节以保持与
+            # hashlib.md5(...).digest() 完全一致的确定性向量生成行为
+            h = bytes.fromhex(compute_hash(text))
             for j in range(self._dimension):
                 vectors[i][j] = h[j % len(h)] / 255.0
 
         if normalize:
-            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-            norms = np.where(norms == 0, 1, norms)
-            vectors = vectors / norms
+            vectors = l2_normalize(vectors)
 
         return vectors
 

@@ -42,10 +42,7 @@ WHITELIST_PATHS: frozenset = frozenset(
     {
         "/",               # 首页
         "/api/health",     # 健康检查
-        "/api/docs",       # API 文档
-        "/openapi.json",   # OpenAPI Schema
-        "/docs",           # Swagger UI
-        "/redoc",          # ReDoc 文档
+        "/api/auth/token", # 令牌签发（认证前需可访问）
     }
 )
 
@@ -149,7 +146,7 @@ def create_auth_middleware(
 
         # ---------- 步骤2: 检查白名单路径 ----------
         path = request.url.path
-        if path in WHITELIST_PATHS:
+        if path in WHITELIST_PATHS or path.startswith("/static/"):
             return await call_next(request)
 
         # ---------- 步骤3: 尝试认证 ----------

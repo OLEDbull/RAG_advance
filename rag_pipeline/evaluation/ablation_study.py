@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    EvaluationMetrics, EvaluationError,
+    EvaluationMetrics, EvaluationError, stage_error,
+    optional_import, format_exception,
 )
 from .ragas_evaluator import RagasEvaluator, EvalSample
 
@@ -102,7 +103,7 @@ class AblationStudy:
 
         self.logger.info("消融实验启动: %d 个变体", len(variant_results))
 
-        try:
+        with stage_error(EvaluationError, "消融实验", logger=self.logger):
             results: List[AblationResult] = []
             baseline_metrics: Optional[EvaluationMetrics] = None
 
@@ -152,14 +153,6 @@ class AblationStudy:
 
             self.logger.info("消融实验完成: %d 个结果", len(results))
             return results
-
-        except EvaluationError:
-            raise
-        except Exception as e:
-            raise EvaluationError(
-                "消融实验失败",
-                cause=e,
-            ) from e
 
     def _compute_delta(self, baseline: EvaluationMetrics,
                        variant: EvaluationMetrics) -> Dict[str, float]:
@@ -256,28 +249,27 @@ class AblationStudy:
         Returns:
             pandas DataFrame
         """
-        try:
-            import pandas as pd
-            rows = []
-            for r in results:
-                m = r.metrics
-                row = {
-                    "variant": r.variant_name,
-                    "description": r.description,
-                    "faithfulness": m.faithfulness,
-                    "answer_relevancy": m.answer_relevancy,
-                    "context_precision": m.context_precision,
-                    "context_recall": m.context_recall,
-                    "answer_correctness": m.answer_correctness,
-                }
-                if r.delta:
-                    for k, v in r.delta.items():
-                        row[f"delta_{k}"] = v
-                rows.append(row)
-            return pd.DataFrame(rows)
-        except ImportError:
+        pd = optional_import("pandas")
+        if pd is None:
             self.logger.warning("pandas 未安装,无法生成 DataFrame")
             return None
+        rows = []
+        for r in results:
+            m = r.metrics
+            row = {
+                "variant": r.variant_name,
+                "description": r.description,
+                "faithfulness": m.faithfulness,
+                "answer_relevancy": m.answer_relevancy,
+                "context_precision": m.context_precision,
+                "context_recall": m.context_recall,
+                "answer_correctness": m.answer_correctness,
+            }
+            if r.delta:
+                for k, v in r.delta.items():
+                    row[f"delta_{k}"] = v
+            rows.append(row)
+        return pd.DataFrame(rows)
 
 
 if __name__ == "__main__":

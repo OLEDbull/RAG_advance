@@ -16,10 +16,11 @@ RRF(Reciprocal Rank Fusion,倒数排名融合)是一种简单而有效的多路�
 - 返回统一格式的 RetrievedItem 列表
 """
 
+import copy
 from typing import List, Dict, Tuple, Optional
 
 from rag_pipeline.config import get_settings, get_logger
-from rag_pipeline.core import RetrievedItem, RetrievalError
+from rag_pipeline.core import RetrievedItem, RetrievalError, stage_error
 
 
 class RRFFusion:
@@ -75,7 +76,10 @@ class RRFFusion:
             [len(rl) for rl in non_empty_lists],
         )
 
-        try:
+        with stage_error(RetrievalError, "RRF 融合",
+                         context={"num_lists": len(non_empty_lists),
+                                  "total_items": sum(len(l) for l in non_empty_lists)},
+                         logger=self.logger):
             # 收集每个 chunk 的 RRF 分数与最佳 RetrievedItem
             rrf_scores: Dict[str, float] = {}
             best_items: Dict[str, RetrievedItem] = {}
@@ -111,15 +115,16 @@ class RRFFusion:
                 # 多路命中的标记为 "hybrid",单路保留原来源
                 source_label = "hybrid" if len(sources) > 1 else sources[0]
 
+                fused_chunk = copy.copy(base_item.chunk)
+                fused_chunk.metadata = dict(base_item.chunk.metadata)
+                fused_chunk.metadata["_rrf_sources"] = sources
+                fused_chunk.metadata["_rrf_score"] = rrf_scores[chunk_id]
                 fused_item = RetrievedItem(
-                    chunk=base_item.chunk,
-                    score=round(rrf_scores[chunk_id], 6),
+                    chunk=fused_chunk,
+                    score=rrf_scores[chunk_id],
                     source=source_label,
                     rank=rank,
                 )
-                # 附加融合元数据
-                fused_item.chunk.metadata["_rrf_sources"] = sources
-                fused_item.chunk.metadata["_rrf_score"] = rrf_scores[chunk_id]
                 fused_results.append(fused_item)
 
             self.logger.info(
@@ -128,13 +133,6 @@ class RRFFusion:
                 len(fused_results),
             )
             return fused_results
-
-        except Exception as e:
-            raise RetrievalError(
-                "RRF 融合失败",
-                context={"num_lists": len(non_empty_lists), "total_items": sum(len(l) for l in non_empty_lists)},
-                cause=e,
-            ) from e
 
     def fuse_with_scores(self, result_lists: List[List[Tuple[str, int]]]) -> List[Tuple[str, float]]:
         """

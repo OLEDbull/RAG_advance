@@ -19,6 +19,7 @@
 
 import os
 import sys
+import threading
 from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
@@ -173,12 +174,13 @@ class Settings:
     embedding_dim: int = 0
     embedding_mode: str = ""           # Embedding 模式: local / api
     embedding_api_base: str = ""       # Embedding API 地址(api 模式时生效)
+    embedding_api_key: str = ""        # Embedding API 密钥(独立配置,为空时复用 llm_api_key)
     use_faiss: bool = True
 
     # ========== 精排层 ==========
     rerank_top_k: int = 0
     rerank_model: str = ""
-    rerank_mode: str = "cross-encoder"  # 精排模式: cross-encoder / mock
+    rerank_mode: str = "api"           # 精排模式: api / cross-encoder / mock
     noise_threshold: float = 0.0
 
     # ========== 生成层 ==========
@@ -200,6 +202,7 @@ class Settings:
     log_level: str = ""
     log_format: str = ""
     log_to_file: bool = True
+    log_json: bool = False                # 是否启用 JSON 结构化日志(生产环境推荐)
 
     # ========== 性能 ==========
     batch_size: int = 0
@@ -213,6 +216,19 @@ class Settings:
     cache_ttl_response: int = 3600          # L1 语义响应缓存 TTL(1 小时)
     cache_ttl_embedding: int = 86400        # L2 Embedding 缓存 TTL(24 小时)
     cache_ttl_retrieval: int = 1800         # L3 检索结果缓存 TTL(30 分钟)
+
+    # ========== 缓存容量上限 ==========
+    cache_max_entries: int = 5000           # 每层最大缓存条目数
+    cache_max_bytes: int = 268435456        # 每层最大内存占用(256MB)
+
+    # ========== 记忆机制 ==========
+    memory_enabled: bool = True             # 是否启用记忆机制
+    memory_max_short_term_turns: int = 10   # 短期记忆最大保留轮数
+    memory_max_long_term_items: int = 500   # 长期记忆最大条目数
+    memory_extraction_threshold: float = 0.7  # 长期记忆提取的置信度阈值
+    memory_retrieval_top_k: int = 5         # 记忆检索返回的最大条目数
+    memory_decay_rate: float = 0.01         # 长期记忆重要性衰减率(每天)
+    memory_session_ttl: int = 3600          # 短期记忆会话 TTL(秒)
 
     def __post_init__(self) -> None:
         """初始化后处理:环境变量覆盖、路径解析、参数校验。"""
@@ -242,6 +258,9 @@ class Settings:
         env_embedding_api_base = os.environ.get("RAG_EMBEDDING_API_BASE", "")
         if env_embedding_api_base:
             self.embedding_api_base = env_embedding_api_base
+        env_embedding_api_key = os.environ.get("RAG_EMBEDDING_API_KEY", "")
+        if env_embedding_api_key:
+            self.embedding_api_key = env_embedding_api_key
 
     def _resolve_paths(self) -> None:
         """将相对路径解析为基于 project_root 的绝对路径。"""
@@ -366,6 +385,16 @@ class Settings:
                 f"cache_ttl_retrieval 必须大于 0, 当前值: {self.cache_ttl_retrieval}"
             )
 
+        # 缓存容量上限校验
+        if self.cache_max_entries <= 0:
+            errors.append(
+                f"cache_max_entries 必须大于 0, 当前值: {self.cache_max_entries}"
+            )
+        if self.cache_max_bytes < 1024 * 1024:  # 至少 1MB
+            errors.append(
+                f"cache_max_bytes 不能小于 1MB(1048576), 当前值: {self.cache_max_bytes}"
+            )
+
         # API 模式下的额外校验
         if self.llm_mode == "api":
             if not self.llm_api_base:
@@ -379,8 +408,12 @@ class Settings:
         if self.embedding_mode == "api":
             if not self.embedding_api_base:
                 errors.append("embedding_mode=api 时 embedding_api_base 不能为空")
-            if not self.llm_api_key:
-                errors.append("embedding_mode=api 时需设置 RAG_LLM_API_KEY(复用 LLM 密钥)")
+            # embedding_api_key 独立配置,为空时回退到 llm_api_key
+            effective_key = self.embedding_api_key or self.llm_api_key
+            if not effective_key:
+                errors.append(
+                    "embedding_mode=api 时需设置 RAG_EMBEDDING_API_KEY 或 RAG_LLM_API_KEY"
+                )
 
         if errors:
             raise ConfigError(
@@ -408,6 +441,8 @@ class Settings:
         # 敏感字段脱敏
         if snapshot.get("llm_api_key"):
             snapshot["llm_api_key"] = "***"
+        if snapshot.get("embedding_api_key"):
+            snapshot["embedding_api_key"] = "***"
         return snapshot
 
     # ==================== 工厂方法 ====================
@@ -462,6 +497,8 @@ class Settings:
 # ==================== 单例管理 ====================
 
 _settings_instance: Optional[Settings] = None
+# 模块级锁:保护单例的检查-then-act 操作,避免多线程并发首次调用创建多个实例
+_settings_lock = threading.Lock()
 
 
 def get_settings() -> Settings:
@@ -469,6 +506,8 @@ def get_settings() -> Settings:
     获取全局配置单例。
 
     首次调用时从 YAML 配置文件加载,后续返回同一实例。
+    线程安全:使用双重检查锁定模式(double-checked locking),
+    保证多线程并发首次调用时只创建一个实例。
 
     Returns:
         Settings 单例
@@ -477,15 +516,25 @@ def get_settings() -> Settings:
         ConfigError: 配置加载或校验失败
     """
     global _settings_instance
-    if _settings_instance is None:
-        _settings_instance = Settings.from_config_file()
+    # 快速路径:已初始化时直接返回(无锁;bool 读取在 GIL 下原子)
+    if _settings_instance is not None:
+        return _settings_instance
+    with _settings_lock:
+        # 双重检查:可能在等待锁期间已被其他线程完成初始化
+        if _settings_instance is None:
+            _settings_instance = Settings.from_config_file()
     return _settings_instance
 
 
 def reset_settings() -> None:
-    """重置配置单例(主要用于测试场景)。"""
+    """
+    重置配置单例(主要用于测试场景)。
+
+    线程安全:通过 _settings_lock 保护,避免与并发的 get_settings 产生竞争。
+    """
     global _settings_instance
-    _settings_instance = None
+    with _settings_lock:
+        _settings_instance = None
 
 
 if __name__ == "__main__":

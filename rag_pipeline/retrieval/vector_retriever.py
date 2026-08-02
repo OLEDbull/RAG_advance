@@ -23,7 +23,9 @@ from typing import List, Optional
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
     Chunk, Query, RetrievedItem, RetrievalError, validate_non_empty,
+    stage_error, safe_call,
 )
+from rag_pipeline.core.cache_utils import TTLCache
 from rag_pipeline.retrieval.embedder import BaseEmbedder, create_embedder
 
 
@@ -66,6 +68,9 @@ class VectorRetriever:
         self._faiss_index = None  # FAISS 索引
         self._is_indexed = False
 
+        # 查询向量编码缓存(基于 query 文本 hash),避免相同查询重复调用 Embedding API
+        self._query_cache = TTLCache(ttl=300, max_entries=2000)
+
     def build_index(self, chunks: List[Chunk],
                     batch_size: Optional[int] = None) -> None:
         """
@@ -78,6 +83,10 @@ class VectorRetriever:
         Raises:
             RetrievalError: 索引构建失败
         """
+        # 清理旧索引
+        self._release_faiss_index()
+        self._vectors = None
+
         settings = get_settings()
         batch = batch_size or settings.batch_size
 
@@ -87,7 +96,9 @@ class VectorRetriever:
         self.logger.info("开始构建向量索引,共 %d 个切片", len(chunks))
         self._chunks = list(chunks)
 
-        try:
+        with stage_error(RetrievalError, "向量索引构建",
+                         context={"model": self.model_name, "chunk_count": len(self._chunks)},
+                         logger=self.logger):
             # 批量编码
             texts = [c.content for c in self._chunks]
             self.logger.info("编码 %d 个文本...", len(texts))
@@ -110,15 +121,6 @@ class VectorRetriever:
                 self._vectors.shape[0], self._vectors.shape[1],
             )
 
-        except RetrievalError:
-            raise
-        except Exception as e:
-            raise RetrievalError(
-                "向量索引构建失败",
-                context={"model": self.model_name, "chunk_count": len(self._chunks)},
-                cause=e,
-            ) from e
-
     def _build_faiss_index(self) -> None:
         """构建 FAISS 索引(Inner Product,配合归一化向量等价于余弦相似度)。"""
         try:
@@ -127,19 +129,38 @@ class VectorRetriever:
             dim = self._vectors.shape[1]
             # 使用 Inner Product 索引(向量已归一化,IP = 余弦相似度)
             self._faiss_index = faiss.IndexFlatIP(dim)
-            self._faiss_index.add(self._vectors)
+            # FAISS 要求 C-contiguous float32 数组,归一化运算后可能不连续
+            contiguous_vectors = np.ascontiguousarray(self._vectors, dtype=np.float32)
+            self._faiss_index.add(contiguous_vectors)
             self.logger.info("FAISS 索引构建完成(IndexFlatIP)")
         except ImportError:
             self.logger.warning("faiss 未安装,退化为 NumPy 暴力检索")
             self.use_faiss = False
 
-    def search(self, query: Query, top_k: Optional[int] = None) -> List[RetrievedItem]:
+    def _release_faiss_index(self) -> None:
+        """安全释放 FAISS 索引资源。"""
+        if self._faiss_index is not None:
+            safe_call(self._faiss_index, "reset", logger=self.logger, warn_msg="FAISS 索引重置")
+            self._faiss_index = None
+
+    def _get_cached_query_vec(self, text: str) -> Optional[np.ndarray]:
+        """从缓存获取查询向量(命中且未过期时返回向量副本)。"""
+        return self._query_cache.get(text)
+
+    def _set_cached_query_vec(self, text: str, vec: np.ndarray) -> None:
+        """缓存查询向量。"""
+        self._query_cache.set(text, vec)
+
+    def search(self, query: Query, top_k: Optional[int] = None,
+               query_vec: Optional[np.ndarray] = None) -> List[RetrievedItem]:
         """
         执行向量检索。
 
         Args:
             query: 查询对象
             top_k: 召回数量
+            query_vec: 预计算的查询向量(可选),传入时跳过编码步骤。
+                       支持外部预编码以实现并行检索优化。
 
         Returns:
             按相似度降序排列的 RetrievedItem 列表
@@ -150,19 +171,37 @@ class VectorRetriever:
         if not self._is_indexed:
             raise RetrievalError("向量索引未构建,请先调用 build_index()")
 
+        # 防御:close() 后 _vectors 可能为 None
+        if self._vectors is None and (not self.use_faiss or self._faiss_index is None):
+            raise RetrievalError("向量索引已释放,请重新构建")
+
         k = top_k or self.top_k
         k = min(k, len(self._chunks))  # 不超过索引大小
         validate_non_empty(query.text, "query.text")
 
-        try:
-            # 编码查询
-            query_vec = self._embedder.encode(
-                [query.effective_text], normalize=True,
-            )
+        with stage_error(RetrievalError, f"向量检索: {query.text[:50]}",
+                         logger=self.logger):
+            # 获取查询向量:优先使用传入的预计算向量,其次查缓存,最后编码
+            if query_vec is not None:
+                query_vec = np.asarray(query_vec, dtype=np.float32)
+                if query_vec.ndim == 1:
+                    query_vec = query_vec.reshape(1, -1)
+            else:
+                cached = self._get_cached_query_vec(query.effective_text)
+                if cached is not None:
+                    query_vec = cached.reshape(1, -1).astype(np.float32)
+                    self.logger.debug("查询向量缓存命中: '%s'", query.text[:30])
+                else:
+                    query_vec = self._embedder.encode(
+                        [query.effective_text], normalize=True,
+                    )
+                    self._set_cached_query_vec(query.effective_text, query_vec[0])
 
             # 检索
             if self.use_faiss and self._faiss_index is not None:
-                scores, indices = self._faiss_index.search(query_vec, k)
+                # FAISS 要求 C-contiguous 数组
+                query_vec_contiguous = np.ascontiguousarray(query_vec, dtype=np.float32)
+                scores, indices = self._faiss_index.search(query_vec_contiguous, k)
                 scores = scores[0]
                 indices = indices[0]
             else:
@@ -190,17 +229,11 @@ class VectorRetriever:
             )
             return results
 
-        except RetrievalError:
-            raise
-        except Exception as e:
-            raise RetrievalError(
-                f"向量检索失败: {query.text[:50]}",
-                cause=e,
-            ) from e
-
     def encode_query(self, text: str) -> np.ndarray:
         """
         将文本编码为向量(供外部调用)。
+
+        使用查询向量缓存,相同文本不重复调用编码 API。
 
         Args:
             text: 待编码文本
@@ -208,8 +241,14 @@ class VectorRetriever:
         Returns:
             归一化后的向量
         """
+        # 优先查缓存
+        cached = self._get_cached_query_vec(text)
+        if cached is not None:
+            return np.array(cached, dtype=np.float32)
         vec = self._embedder.encode([text], normalize=True)
-        return np.array(vec[0], dtype=np.float32)
+        result = np.array(vec[0], dtype=np.float32)
+        self._set_cached_query_vec(text, result)
+        return result
 
     def encode_texts(self, texts: List[str],
                      batch_size: Optional[int] = None) -> np.ndarray:
@@ -237,6 +276,13 @@ class VectorRetriever:
     def corpus_size(self) -> int:
         """索引语料大小。"""
         return len(self._chunks)
+
+    def close(self) -> None:
+        """释放资源。"""
+        self._release_faiss_index()
+        self._vectors = None
+        self._query_cache.clear()
+        safe_call(self._embedder, "close", logger=self.logger)
 
 
 if __name__ == "__main__":

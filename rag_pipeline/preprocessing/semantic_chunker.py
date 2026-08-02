@@ -23,7 +23,7 @@ from typing import List, Optional
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    Chunk, Document, ChunkingError, count_tokens_approx,
+    Chunk, Document, ChunkingError, count_tokens_approx, safe_call, stage_error,
 )
 from rag_pipeline.retrieval.embedder import BaseEmbedder, create_embedder
 
@@ -40,15 +40,21 @@ class SemanticChunker:
     """
 
     # 递归分割使用的分隔符层级(从粗到细)
+    # 修复:补充全角标点(！？，；、)以支持中文文本的自然断句
     _SEPARATORS = [
         "\n\n\n",  # 大段落分隔
         "\n\n",    # 段落分隔
         "\n",      # 换行
         "。",      # 中文句号
+        "！",      # 中文感叹号
+        "？",      # 中文问号
+        "；",      # 中文分号
+        "，",      # 中文逗号
+        "、",      # 中文顿号
         ". ",      # 英文句号
-        "!",       # 感叹号
-        "?",       # 问号
-        ";",       # 分号
+        "!",       # 英文感叹号
+        "?",       # 英文问号
+        ";",       # 英文分号
         " ",       # 空格
         "",        # 字符级(最后兜底)
     ]
@@ -60,6 +66,11 @@ class SemanticChunker:
     # - [。!?！？]  : 中文句号、中英文感叹号/问号(始终视为句子结束)
     # 使用非捕获组 (?:...)+ 使连续标点(如 ".!" "?!")作为一组捕获
     _SENTENCE_ENDINGS = re.compile(r"((?:(?<!\d)[.]|[。!?！？])+\s*)")
+
+    # 句子结束符字符集合(用于判断 re.split 捕获到的分隔符)
+    # 修复:之前检查字符串 "。!?.!?" 中 ASCII !? 重复,缺少全角 ！？(U+FF01/U+FF1F)
+    # 导致正则捕获到全角标点后,检查逻辑无法识别,句子未被正确切分
+    _ENDING_CHARS = frozenset("。!?！？.")
 
     def __init__(self, chunk_size: Optional[int] = None,
                  chunk_overlap: Optional[int] = None,
@@ -81,13 +92,16 @@ class SemanticChunker:
             embedder: 自定义 Embedder 实例(默认从配置自动创建)
         """
         settings = get_settings()
-        self.chunk_size = chunk_size or settings.chunk_size
-        self.chunk_overlap = chunk_overlap or settings.chunk_overlap
-        self.min_chunk_size = min_chunk_size or settings.min_chunk_size
+        # 修复:使用 is not None 替代 or 运算符
+        # or 运算符会将 0 视为 falsy,导致 chunk_overlap=0 被覆盖为 config 默认值
+        # 这会造成内容重复(overlap 被错误应用)和参数校验失败
+        self.chunk_size = chunk_size if chunk_size is not None else settings.chunk_size
+        self.chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.chunk_overlap
+        self.min_chunk_size = min_chunk_size if min_chunk_size is not None else settings.min_chunk_size
         self.strategy = strategy
         # 语义切分专用参数
-        self.semantic_threshold = semantic_threshold or settings.semantic_threshold
-        self.semantic_batch_size = semantic_batch_size or settings.semantic_batch_size
+        self.semantic_threshold = semantic_threshold if semantic_threshold is not None else settings.semantic_threshold
+        self.semantic_batch_size = semantic_batch_size if semantic_batch_size is not None else settings.semantic_batch_size
         self.logger = get_logger(self.__class__.__name__)
 
         # Embedder 抽象(支持 local / api 模式)
@@ -134,7 +148,11 @@ class SemanticChunker:
             self.logger.warning("文档内容为空,跳过切片: %s", document.source_path)
             return []
 
-        try:
+        with stage_error(
+            ChunkingError,
+            f"切片: {document.source_path}",
+            logger=self.logger,
+        ):
             self.logger.info(
                 "开始切片: %s (策略=%s, 内容长度=%d 字符)",
                 document.source_path, self.strategy, len(document.content),
@@ -160,14 +178,6 @@ class SemanticChunker:
                 "切片完成: %s (产出 %d 个切片)", document.source_path, len(chunks),
             )
             return chunks
-
-        except ChunkingError:
-            raise
-        except Exception as e:
-            raise ChunkingError(
-                f"切片失败: {document.source_path}",
-                cause=e,
-            ) from e
 
     def chunk_text(self, text: str, doc_id: str = "") -> List[Chunk]:
         """
@@ -492,17 +502,15 @@ class SemanticChunker:
         Returns:
             (N, dim) 的 numpy 数组;模型不可用时返回 None
         """
-        try:
-            self.logger.info("获取句子 Embedding(语义切分)...")
-            embeddings = self._embedder.encode(
-                sentences,
-                batch_size=self.semantic_batch_size,
-                normalize=True,
-            )
-            return np.array(embeddings)
-        except Exception as e:
-            self.logger.warning("Embedding 获取失败: %s", e)
+        self.logger.info("获取句子 Embedding(语义切分)...")
+        embeddings = safe_call(
+            self._embedder, "encode", sentences,
+            batch_size=self.semantic_batch_size, normalize=True,
+            default=None, logger=self.logger, warn_msg="Embedding 获取失败",
+        )
+        if embeddings is None:
             return None
+        return np.array(embeddings)
 
     @staticmethod
     def _compute_adjacent_similarities(embeddings: np.ndarray) -> List[float]:
@@ -593,13 +601,16 @@ class SemanticChunker:
         current = ""
         for part in parts:
             current += part
-            # part 以句末标点开头 → 这是捕获到的结束符,句子完整
-            if part and part[0] in "。!?.!?":
+            # 修复:使用 _ENDING_CHARS frozenset 判断捕获到的分隔符
+            # 之前使用 "。!?.!?" 字符串,其中 ASCII !? 重复且缺少全角 ！？
+            # 导致正则捕获到 ！？(U+FF01/U+FF1F) 后无法识别,句子未被切分
+            if part and part[0] in self._ENDING_CHARS:
                 sentences.append(current)
                 current = ""
             elif current and len(current) > self.chunk_size:
-                # 过长且无句末标点的文本(如代码块、长公式),按预算切分
-                sentences.append(current)
+                # 过长且无句末标点的文本,尝试在逗号处切分
+                sub_sentences = self._split_at_commas(current)
+                sentences.extend(sub_sentences)
                 current = ""
         if current.strip():
             sentences.append(current)
@@ -654,6 +665,50 @@ class SemanticChunker:
 
         return result
 
+    def _split_at_commas(self, text: str) -> List[str]:
+        """
+        在中文逗号(，；、)处切分超长文本。
+
+        当文本超过 chunk_size 且无句子结束符时,在逗号处切分可以避免
+        在词/句中间硬切,保持语义相对完整。
+
+        Args:
+            text: 超长无句号文本
+
+        Returns:
+            切分后的文本片段列表
+        """
+        if len(text) <= self.chunk_size:
+            return [text] if text.strip() else []
+
+        # 按中文逗号/分号/顿号切分,保留分隔符
+        comma_pattern = re.compile(r'([，；、])')
+        parts = comma_pattern.split(text)
+
+        # 重新组装:将分隔符附加到前一段
+        segments = []
+        current = ""
+        for part in parts:
+            current += part
+            # 遇到逗号类分隔符时,检查是否需要切分
+            if part and part[0] in '，；、':
+                if len(current) >= self.chunk_size * 0.7:
+                    segments.append(current)
+                    current = ""
+
+        if current.strip():
+            segments.append(current)
+
+        # 如果切分后仍有超长片段,递归用 _force_split 兜底
+        result = []
+        for seg in segments:
+            if len(seg) > self.chunk_size:
+                result.extend(self._force_split(seg))
+            else:
+                result.append(seg)
+
+        return result if result else [text]
+
     def _get_overlap_suffix(self, text: str) -> str:
         """
         获取切片末尾的重叠文本。
@@ -686,8 +741,10 @@ class SemanticChunker:
         """
         合并过小的切片:长度低于 min_chunk_size 的与相邻切片合并。
 
-        修复:小切片优先合并到后续大切片(作为前缀),而非单独输出。
-        避免产生 "2." 等无意义的独立切片。
+        修复:
+        1. 小切片优先合并到后续大切片(作为前缀),而非单独输出
+        2. 不添加 "\n" 分隔符 — 原文中不存在的新行会导致内容比对异常
+           直接拼接保留原始文本的连续性
 
         Args:
             pieces: 原始切片列表
@@ -703,8 +760,8 @@ class SemanticChunker:
 
         for piece in pieces:
             if len(piece) < self.min_chunk_size:
-                # 累积小切片
-                candidate = buffer + "\n" + piece if buffer else piece
+                # 累积小切片,不添加分隔符(避免引入原文中不存在的字符)
+                candidate = buffer + piece if buffer else piece
                 if len(candidate) <= self.chunk_size:
                     buffer = candidate
                 else:
@@ -713,8 +770,8 @@ class SemanticChunker:
                     buffer = piece
             else:
                 if buffer:
-                    # 将小切片合并到当前大切片前面,而非单独输出
-                    combined = buffer + "\n" + piece
+                    # 将小切片合并到当前大切片前面
+                    combined = buffer + piece
                     if len(combined) <= self.chunk_size:
                         merged.append(combined)
                     else:
@@ -726,8 +783,8 @@ class SemanticChunker:
 
         # 末尾残留的小片段:合并到最后一个切片
         if buffer:
-            if merged and len(merged[-1]) + len(buffer) + 1 <= self.chunk_size:
-                merged[-1] = merged[-1] + "\n" + buffer
+            if merged and len(merged[-1]) + len(buffer) <= self.chunk_size:
+                merged[-1] = merged[-1] + buffer
             else:
                 merged.append(buffer)
 

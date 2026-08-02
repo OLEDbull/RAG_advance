@@ -20,6 +20,7 @@
 import json
 import logging
 import sys
+import threading
 import contextvars
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -39,18 +40,23 @@ __all__ = [
 
 # 使用 contextvars 存储当前日志上下文,保证线程/协程安全
 # 每个上下文是一个字典,记录 request_id、user 等字段
-_log_context: contextvars.ContextVar[Dict[str, Any]] = contextvars.ContextVar(
-    "rag_log_context", default={}
+# 不使用可变默认值({}),避免跨上下文共享同一个 dict 对象
+_log_context: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "rag_log_context", default=None
 )
 
-# 全局初始化标志(线程安全由 GIL 保证标志的简单读写)
+# 全局初始化锁(保护 _logging_initialized 的检查-then-act 操作)
+_logging_init_lock = threading.Lock()
+
+# 全局初始化标志
 _logging_initialized: bool = False
 
 
 def _get_context() -> Dict[str, Any]:
     """获取当前日志上下文快照。"""
     try:
-        return dict(_log_context.get())
+        ctx = _log_context.get()
+        return dict(ctx) if ctx else {}
     except Exception:
         return {}
 
@@ -234,42 +240,46 @@ def setup_structured_logging(
     root_logger = logging.getLogger()
     root_logger.setLevel(level_num)
 
-    if _logging_initialized:
-        root_logger.setLevel(level_num)
-        return root_logger
+    with _logging_init_lock:
+        if _logging_initialized:
+            return root_logger
 
-    formatter = JsonFormatter()
+        formatter = JsonFormatter()
 
-    # 控制台 handler
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(level_num)
-    console_handler.setFormatter(formatter)
-    root_logger.addHandler(console_handler)
+        # 控制台 handler
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(level_num)
+        console_handler.setFormatter(formatter)
+        root_logger.addHandler(console_handler)
 
-    # 文件 handler(滚动日志: 单文件 10MB,保留 5 个备份)
-    if log_to_file:
-        try:
-            log_path = Path(log_dir)
-            log_path.mkdir(parents=True, exist_ok=True)
-            log_file = log_path / "rag_pipeline.json.log"
-            file_handler = RotatingFileHandler(
-                log_file,
-                maxBytes=10 * 1024 * 1024,
-                backupCount=5,
-                encoding="utf-8",
-            )
-            file_handler.setLevel(level_num)
-            file_handler.setFormatter(formatter)
-            root_logger.addHandler(file_handler)
-        except Exception:
-            # 文件 handler 创建失败,降级为仅控制台输出
-            pass
+        # 文件 handler(滚动日志: 单文件 10MB,保留 5 个备份)
+        if log_to_file:
+            try:
+                log_path = Path(log_dir)
+                log_path.mkdir(parents=True, exist_ok=True)
+                log_file = log_path / "rag_pipeline.json.log"
+                file_handler = RotatingFileHandler(
+                    log_file,
+                    maxBytes=10 * 1024 * 1024,
+                    backupCount=5,
+                    encoding="utf-8",
+                )
+                file_handler.setLevel(level_num)
+                file_handler.setFormatter(formatter)
+                root_logger.addHandler(file_handler)
+            except Exception as e:
+                # 文件 handler 创建失败,降级为仅控制台输出(输出到 stderr 避免静默失败)
+                print(
+                    f"[WARNING] 文件日志 handler 创建失败,降级为仅控制台输出: {e}",
+                    file=sys.stderr,
+                )
 
-    # 降低第三方库的日志噪音
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
-    logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
+        # 降低第三方库的日志噪音
+        logging.getLogger("urllib3").setLevel(logging.WARNING)
+        logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
 
-    _logging_initialized = True
+        _logging_initialized = True
+
     root_logger.info(
         "结构化日志系统初始化完成",
         extra={"level": level, "log_to_file": log_to_file},
@@ -322,12 +332,13 @@ def _reset_logging() -> None:
     """
     重置日志系统状态(仅供测试使用)。
 
-    清除初始化标志,移除 root logger 的所有 handler。
+    清除初始化标志,移除并关闭 root logger 的所有 handler(释放文件句柄)。
     """
     global _logging_initialized
     root_logger = logging.getLogger()
     for handler in list(root_logger.handlers):
         root_logger.removeHandler(handler)
+        handler.close()  # 关闭 handler 释放底层资源(文件句柄等)
     _logging_initialized = False
 
 

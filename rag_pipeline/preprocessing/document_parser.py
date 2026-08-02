@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 from rag_pipeline.config import get_logger, get_settings
-from rag_pipeline.core import Document, DocumentParseError, validate_non_empty
+from rag_pipeline.core import Document, DocumentParseError, optional_import, stage_error, validate_non_empty
 
 
 class DocumentParser(ABC):
@@ -92,7 +92,12 @@ class DocumentParser(ABC):
         self.logger.info("开始解析文件: %s (类型=%s, 大小=%d bytes)",
                          file_path, file_type, file_size)
 
-        try:
+        with stage_error(
+            DocumentParseError,
+            f"解析: {file_path}",
+            context={"file": file_path, "file_type": file_type},
+            logger=self.logger,
+        ):
             content = self._parse_content(str(path))
             # 内容非空校验
             if not content or not content.strip():
@@ -120,15 +125,6 @@ class DocumentParser(ABC):
             self.logger.info("解析成功: %s (内容长度=%d 字符)",
                              path.name, len(content))
             return doc
-
-        except DocumentParseError:
-            raise
-        except Exception as e:
-            raise DocumentParseError(
-                f"解析失败: {file_path}",
-                context={"file": file_path, "file_type": file_type},
-                cause=e,
-            ) from e
 
     def parse_text(self, text: str, source_label: str = "raw_text",
                     file_type: str = "txt") -> Document:
@@ -239,17 +235,16 @@ class DocxParser(DocumentParser):
 
     def _parse_content(self, file_path: str) -> str:
         """解析 DOCX/DOCM 文件,提取段落与表格内容。"""
-        try:
-            import docx
-            from docx.opc.constants import CONTENT_TYPE as CT
-            from docx.opc.package import OpcPackage
-        except ImportError as e:
-            raise DocumentParseError(
-                "python-docx 库未安装,无法解析 DOCX/DOCM 文件",
-                cause=e,
-            ) from e
+        docx = optional_import("docx", description="DOCX 文件解析", error_cls=DocumentParseError)
+        from docx.opc.constants import CONTENT_TYPE as CT
+        from docx.opc.package import OpcPackage
 
-        try:
+        with stage_error(
+            DocumentParseError,
+            f"DOCX/DOCM 解析: {file_path}",
+            context={"file": file_path},
+            logger=self.logger,
+        ):
             # 尝试普通 DOCX 解析
             try:
                 doc = docx.Document(file_path)
@@ -297,17 +292,6 @@ class DocxParser(DocumentParser):
                 raise DocumentParseError("DOCX/DOCM 文件解析后内容为空")
             return result
 
-        except DocumentParseError:
-            raise
-        except Exception as e:
-            import traceback
-            self.logger.error("DOCX/DOCM 解析失败: %s\n%s", file_path, traceback.format_exc())
-            raise DocumentParseError(
-                f"DOCX/DOCM 文件解析失败: {file_path}",
-                context={"file": file_path},
-                cause=e,
-            ) from e
-
 
 class PdfParser(DocumentParser):
     """PDF 解析器:基于 word 坐标重建文本,修复空格丢失与断行问题。
@@ -325,7 +309,7 @@ class PdfParser(DocumentParser):
     _NOISE_PATTERNS = [
         (r"\[{2,}", ""),           # 连续左方括号 [[[ → 删除
         (r"\]{2,}", ""),           # 连续右方括号 ]]] → 删除
-        (r"[^\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\w\s，。！？、；：""''（）—…·\-.,!?;:'\"()%/<>@#&+=|\\^~`{}$\[\]*]", ""),
+        (r"[^]\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\w\s，。！？、；：""''（）—…·.,!?;:'\"()%/<>@#&+=|\\^~`{}$[*-]", ""),
     ]
 
     def _clean_text(self, text: str) -> str:
@@ -458,8 +442,8 @@ class PdfParser(DocumentParser):
         """
         mid = page_width / 2
 
-        left_words = [w for w in words if w["x1"] <= mid]
-        right_words = [w for w in words if w["x0"] > mid]
+        left_words = [w for w in words if (w["x0"] + w["x1"]) / 2 <= mid]
+        right_words = [w for w in words if (w["x0"] + w["x1"]) / 2 > mid]
 
         left_text = self._words_to_text(left_words)
         right_text = self._words_to_text(right_words)
@@ -546,13 +530,7 @@ class PdfParser(DocumentParser):
 
     def _parse_content(self, file_path: str) -> str:
         """解析 PDF 文件,按页提取文本并清洗。"""
-        try:
-            import pdfplumber
-        except ImportError as e:
-            raise DocumentParseError(
-                "pdfplumber 库未安装,无法解析 PDF 文件",
-                cause=e,
-            ) from e
+        pdfplumber = optional_import("pdfplumber", description="PDF 文件解析", error_cls=DocumentParseError)
 
         parts = []
         with pdfplumber.open(file_path) as pdf:
@@ -574,16 +552,11 @@ class HtmlParser(DocumentParser):
 
     def _parse_content(self, file_path: str) -> str:
         """解析 HTML 文件,提取正文文本。"""
-        try:
-            from bs4 import BeautifulSoup
-        except ImportError as e:
-            raise DocumentParseError(
-                "beautifulsoup4 库未安装,无法解析 HTML 文件",
-                cause=e,
-            ) from e
+        bs4 = optional_import("bs4", description="HTML 文件解析", error_cls=DocumentParseError)
+        BeautifulSoup = bs4.BeautifulSoup
 
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            html_content = f.read()
+        # 使用编码回退策略,避免非 UTF-8 文件被静默替换为乱码
+        html_content = self._read_text_with_fallback(file_path)
 
         soup = BeautifulSoup(html_content, "html.parser")
         # 移除脚本与样式

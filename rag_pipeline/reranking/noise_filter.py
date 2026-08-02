@@ -20,7 +20,9 @@ from typing import List, Optional, Set
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    Query, RetrievedItem, RerankingError, compute_hash, tokenize_simple,
+    Query, RetrievedItem, RerankingError, compute_hash, stage_error,
+    tokenize_simple,
+    token_jaccard, token_coverage, clone_chunk_with_metadata,
 )
 
 
@@ -90,7 +92,9 @@ class NoiseFilter:
         self.logger.info("开始噪声过滤: %d 个候选 (阈值=%.2f)",
                          len(items), self.score_threshold)
 
-        try:
+        with stage_error(RerankingError, "噪声过滤",
+                         context={"query": query.text[:50]},
+                         logger=self.logger):
             # Step 1: 阈值过滤
             filtered = self._filter_by_threshold(items)
 
@@ -101,12 +105,41 @@ class NoiseFilter:
             filtered = self._deduplicate(filtered)
 
             # Step 4: 兜底保障(至少保留 min_results 个)
+            # 宁缺毋滥策略:
+            # 1. 先使用严格阈值过滤
+            # 2. 不足时用宽松阈值(严格阈值的1/5,最低0.005)补充
+            # 3. 宽松阈值仍不足时,只要存在 score >= 0.005 的片段,保留最高分的 min_results 个
+            # 4. 所有片段 score < 0.005 时,接受空结果(全部无关,不如不给上下文)
             if len(filtered) < self.min_results and items:
-                filtered = items[:self.min_results]
-                self.logger.warning(
-                    "过滤后仅剩 %d 个,低于下限 %d,已回退使用原始 Top-%d",
-                    len(filtered), self.min_results, self.min_results,
-                )
+                relaxed_threshold = max(self.score_threshold * 0.2, 0.005)
+                relaxed = [item for item in items if item.score >= relaxed_threshold]
+                relaxed = self._deduplicate(relaxed)
+                if len(relaxed) >= self.min_results:
+                    filtered = relaxed[:self.max_results]
+                    self.logger.warning(
+                        "严格阈值(%.3f)过滤后仅剩 %d 个,使用宽松阈值 %.3f 补充至 %d 个",
+                        self.score_threshold,
+                        len([i for i in items if i.score >= self.score_threshold]),
+                        relaxed_threshold, len(filtered),
+                    )
+                else:
+                    # 最后兜底:保留最高分的 N 个(分数 >= 0.005),避免 LLM 无上下文
+                    absolute_min = 0.005
+                    usable = [item for item in items if item.score >= absolute_min]
+                    usable = self._deduplicate(usable)
+                    usable.sort(key=lambda x: x.score, reverse=True)
+                    if usable:
+                        filtered = usable[:max(self.min_results, 1)]
+                        self.logger.warning(
+                            "宽松阈值 %.3f 下仅有 %d 个,保留最高分 %d 个(最低分 %.4f)",
+                            relaxed_threshold, len(relaxed), len(filtered),
+                            min(i.score for i in filtered),
+                        )
+                    else:
+                        self.logger.warning(
+                            "所有候选分数均 < %.3f,判定为全部无关,返回空结果",
+                            absolute_min,
+                        )
 
             # Step 5: 数量上限控制
             filtered = filtered[:self.max_results]
@@ -120,14 +153,6 @@ class NoiseFilter:
                 len(items), len(filtered), len(items) - len(filtered),
             )
             return filtered
-
-        except RerankingError:
-            raise
-        except Exception as e:
-            raise RerankingError(
-                f"噪声过滤失败: {query.text[:50]}",
-                cause=e,
-            ) from e
 
     def _filter_by_threshold(self, items: List[RetrievedItem]) -> List[RetrievedItem]:
         """
@@ -149,7 +174,7 @@ class NoiseFilter:
 
     def _filter_by_relevance(self, query: Query,
                               items: List[RetrievedItem],
-                              min_coverage: float = 0.1) -> List[RetrievedItem]:
+                              min_coverage: float = 0.05) -> List[RetrievedItem]:
         """
         相关性校验:基于查询关键词覆盖率过滤无关切片。
 
@@ -171,14 +196,19 @@ class NoiseFilter:
 
         filtered = []
         for item in items:
-            chunk_tokens = set(tokenize_simple(item.chunk.content))
-            overlap = query_tokens & chunk_tokens
-            coverage = len(overlap) / len(query_tokens) if query_tokens else 0
+            coverage = token_coverage(query.effective_text, item.chunk.content)
 
             if coverage >= min_coverage:
-                # 记录覆盖率到元数据
-                item.chunk.metadata["_keyword_coverage"] = round(coverage, 3)
-                filtered.append(item)
+                # 复制 chunk 和 metadata,避免污染原始对象
+                new_chunk = clone_chunk_with_metadata(
+                    item.chunk, _keyword_coverage=round(coverage, 3),
+                )
+                filtered.append(RetrievedItem(
+                    chunk=new_chunk,
+                    score=item.score,
+                    source=item.source,
+                    rank=item.rank,
+                ))
             else:
                 self.logger.debug(
                     "相关性过滤: 移除覆盖率 %.3f 的切片: %s...",
@@ -245,15 +275,7 @@ class NoiseFilter:
         Returns:
             相似度 [0, 1]
         """
-        tokens1 = set(tokenize_simple(text1))
-        tokens2 = set(tokenize_simple(text2))
-
-        if not tokens1 or not tokens2:
-            return 0.0
-
-        intersection = tokens1 & tokens2
-        union = tokens1 | tokens2
-        return len(intersection) / len(union) if union else 0.0
+        return token_jaccard(text1, text2)
 
     def get_filter_stats(self, before: List[RetrievedItem],
                          after: List[RetrievedItem]) -> dict:

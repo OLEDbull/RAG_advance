@@ -19,7 +19,8 @@ from typing import List, Optional
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    Chunk, Query, RetrievedItem, RetrievalError, validate_non_empty,
+    Chunk, Query, RetrievedItem, RetrievalError, stage_error, validate_non_empty,
+    tokenize_simple,
 )
 
 
@@ -100,7 +101,8 @@ class BM25Retriever:
         k = top_k or self.top_k
         validate_non_empty(query.text, "query.text")
 
-        try:
+        with stage_error(RetrievalError, f"BM25 检索: {query.text[:50]}",
+                         logger=self.logger):
             # 查询分词
             tokenized_query = self._tokenize(query.effective_text)
             if not tokenized_query:
@@ -117,11 +119,13 @@ class BM25Retriever:
 
             # 构建 RetrievedItem
             results = []
-            for rank, idx in enumerate(ranked_indices, start=1):
+            rank = 0
+            for idx in ranked_indices:
                 score = float(scores[idx])
                 # 跳过零分(完全不匹配)
                 if score <= 0:
                     continue
+                rank += 1
                 item = RetrievedItem(
                     chunk=self._chunks[idx],
                     score=score,
@@ -136,14 +140,6 @@ class BM25Retriever:
             )
             return results
 
-        except RetrievalError:
-            raise
-        except Exception as e:
-            raise RetrievalError(
-                f"BM25 检索失败: {query.text[:50]}",
-                cause=e,
-            ) from e
-
     def get_scores(self, query: Query) -> List[float]:
         """
         获取查询对所有切片的 BM25 原始分数。
@@ -157,6 +153,9 @@ class BM25Retriever:
         if not self._is_indexed:
             raise RetrievalError("BM25 索引未构建")
         tokenized_query = self._tokenize(query.effective_text)
+        if not tokenized_query:
+            # 空查询返回全零分数,避免 BM25 内部异常
+            return [0.0] * len(self._chunks)
         return self._bm25.get_scores(tokenized_query).tolist()
 
     @property
@@ -175,7 +174,7 @@ class BM25Retriever:
 
         策略:
         - 优先使用 jieba(若已安装)
-        - 无 jieba 时,英文按空格/标点切分,中文按字符切分
+        - 无 jieba 时,使用 tokenize_simple 退化分词
 
         Args:
             text: 原始文本
@@ -205,21 +204,8 @@ class BM25Retriever:
         except ImportError:
             self.logger.debug("jieba 未安装，使用退化分词")
 
-        # 退化分词:英文按空格,中文按字符
-        tokens = []
-        # 英文单词
-        en_words = re.findall(r"[a-zA-Z]{2,}", text)
-        tokens.extend([w.lower() for w in en_words])
-        # 中文连续字符段(按 2-gram 切分以提升匹配)
-        chinese_segments = re.findall(r"[\u4e00-\u9fff]+", text)
-        for seg in chinese_segments:
-            if len(seg) <= 2:
-                tokens.append(seg)
-            else:
-                # 2-gram 滑窗
-                for i in range(len(seg) - 1):
-                    tokens.append(seg[i:i + 2])
-        return tokens
+        # 退化分词:复用核心 tokenize_simple(英文 [a-zA-Z]{2,} + 中文 2-gram)
+        return tokenize_simple(text)
 
 
 if __name__ == "__main__":

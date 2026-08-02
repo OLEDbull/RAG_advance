@@ -7,8 +7,9 @@
 - **五级流水线**: 预处理 → 召回 → 精排 → 生成 → 评估
 - **双模式支持**: Mock 模式零配置运行，API 模式接入真实大模型
 - **Embedding 双模式**: 本地 SentenceTransformer / 远程 API（无需下载模型）
+- **精排三模式**: 本地 Cross-Encoder / 远程 API / Mock（关键词重叠降级）
 - **混合检索**: BM25 稀疏检索 + 向量稠密检索 + RRF 融合排序
-- **中文优化**: PDF 乱码清理、中文断行修复、语义切分支持
+- **中文优化**: PDF 乱码清理、中文断行修复、DOC/DOCX/DOCM 全格式支持
 - **置信度评估**: 多维度置信度判断，低置信答案自动标记
 - **引用追踪**: 答案引用来源标注，可追溯至原始文档位置
 - **Web 界面**: FastAPI 后端 + 前端页面，支持文件上传与问答
@@ -18,8 +19,8 @@
 ```
 文档输入 → 预处理层 → 召回层 → 精排层 → 生成层 → 评估体系
          解析+切片    BM25+向量   Cross-Encoder   LLM+引用    Ragas+消融
-         结构提取     RRF融合     噪声过滤        置信度判断
-         元数据增强
+         结构提取     RRF融合     API/Mock降级    置信度判断
+         元数据增强   双模式编码  噪声过滤
 ```
 
 ## 🚀 快速开始
@@ -101,11 +102,13 @@ python web/app.py
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `RAG_LLM_API_KEY` | LLM API 密钥 | 空(必需) |
+| `RAG_LLM_API_KEY` | LLM/Embedding/Reranker API 密钥 | 空(API模式必需) |
 | `RAG_LLM_API_BASE` | LLM API 地址 | `https://api.siliconflow.cn/v1` |
 | `RAG_LLM_MODE` | LLM 模式 | `mock` |
-| `RAG_EMBEDDING_MODE` | Embedding 模式 | `local` |
+| `RAG_EMBEDDING_MODE` | Embedding 模式(local/api/mock) | `local` |
 | `RAG_EMBEDDING_API_BASE` | Embedding API 地址 | `https://api.siliconflow.cn/v1` |
+| `RAG_RERANK_MODE` | 精排模式(cross-encoder/api/mock) | `mock` |
+| `RAG_AUTH_ENABLED` | Web 认证开关 | `false` |
 
 ## 📁 项目结构
 
@@ -154,6 +157,15 @@ RAG_advance/
 |------|------|:---:|
 | `local` | 本地 SentenceTransformer 编码 | 是(~2.27GB for bge-m3) |
 | `api` | 调用硅基流动 `/v1/embeddings` API | 否，需联网 |
+| `mock` | 内容哈希生成确定性向量(测试用) | 否 |
+
+## 🎯 精排模式
+
+| 模式 | 说明 | 是否需要下载模型 |
+|------|------|:---:|
+| `cross-encoder` | 本地 Cross-Encoder 模型 | 是(~2GB for bge-reranker-v2-m3) |
+| `api` | 调用硅基流动 `/v1/rerank` API | 否，需联网 |
+| `mock` | 基于关键词重叠打分(默认) | 否 |
 
 ## 🧪 测试
 
@@ -197,14 +209,21 @@ curl -X POST http://127.0.0.1:8000/api/query \
 
 - **预处理**: pdfplumber, python-docx, beautifulsoup4
 - **召回**: rank-bm25, sentence-transformers, faiss-cpu
-- **Embedding**: sentence-transformers(local) / OpenAI 兼容 API(api)
-- **精排**: cross-encoder
+- **Embedding**: sentence-transformers(local) / OpenAI 兼容 API(api) / 内容哈希(mock)
+- **精排**: cross-encoder(local) / OpenAI 兼容 `/v1/rerank` API(api) / 关键词重叠(mock)
 - **生成**: openai(兼容硅基流动/DeepSeek/通义等)
 - **评估**: ragas
-- **Web**: FastAPI, Uvicorn
+- **Web**: FastAPI, Uvicorn (认证默认关闭,可通过 `RAG_AUTH_ENABLED=true` 开启)
 - **测试**: pytest
 
 ## 📝 更新日志
+
+### v0.1.1
+- 精排层新增 API 模式，调用硅基流动 `/v1/rerank` 接口
+- Embedding 新增 mock 模式(内容哈希,测试用)
+- 支持宏启用 Word 文档(.docm)解析
+- Web 认证默认关闭,通过 `RAG_AUTH_ENABLED=true` 开启
+- 中文字符串匹配精确加分
 
 ### v0.1.0
 - 五级流水线架构完成

@@ -43,17 +43,27 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH"
 
+# 创建非特权用户运行应用(安全加固:避免容器以 root 运行)
+RUN groupadd -r ragapp && useradd -r -g ragapp -d /app -s /sbin/nologin ragapp
+
 # 从构建器复制已装好依赖的虚拟环境
 COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
 
 # 复制应用代码(遵循 .dockerignore 过滤无关文件)
-COPY rag_pipeline/ ./rag_pipeline/
-COPY web/ ./web/
-COPY configs/ ./configs/
-COPY main.py ./
-COPY pyproject.toml ./
+COPY --chown=ragapp:ragapp rag_pipeline/ ./rag_pipeline/
+COPY --chown=ragapp:ragapp web/ ./web/
+COPY --chown=ragapp:ragapp configs/ ./configs/
+COPY --chown=ragapp:ragapp main.py ./
+COPY --chown=ragapp:ragapp pyproject.toml ./
+
+# 创建数据/输出目录并赋权(卷挂载点)
+RUN mkdir -p /app/data /app/output /app/logs \
+    && chown -R ragapp:ragapp /app/data /app/output /app/logs
+
+# 切换到非特权用户
+USER ragapp
 
 # 暴露 FastAPI 服务端口
 EXPOSE 8000

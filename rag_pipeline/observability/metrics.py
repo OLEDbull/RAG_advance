@@ -19,6 +19,7 @@
 import threading
 import time
 from collections import defaultdict
+from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = ["MetricsCollector"]
@@ -29,6 +30,22 @@ __all__ = ["MetricsCollector"]
 _TYPE_COUNTER = "counter"
 _TYPE_GAUGE = "gauge"
 _TYPE_HISTOGRAM = "histogram"
+
+# 默认直方图桶边界(秒)
+_DEFAULT_HISTOGRAM_BUCKETS = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0)
+
+
+def silent(default=None):
+    """静默降级装饰器:捕获所有异常,返回默认值。"""
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception:
+                return default
+        return wrapper
+    return decorator
 
 
 def _labels_to_key(labels: Optional[Dict[str, str]]) -> Tuple[Tuple[str, str], ...]:
@@ -73,6 +90,7 @@ def _format_value(value: float) -> str:
     格式化数值为 Prometheus 文本。
 
     整数显示为整数,浮点数保留必要精度。
+    特殊值 Inf/NaN 按 Prometheus 规范输出。
 
     Args:
         value: 数值
@@ -80,6 +98,13 @@ def _format_value(value: float) -> str:
     Returns:
         格式化后的字符串
     """
+    # 处理特殊浮点值,避免 int() 抛出 OverflowError/ValueError
+    if value != value:  # NaN 检测(NaN != NaN)
+        return "NaN"
+    if value == float("inf"):
+        return "+Inf"
+    if value == float("-inf"):
+        return "-Inf"
     if value == int(value):
         return str(int(value))
     return repr(round(value, 6))
@@ -135,17 +160,21 @@ class MetricsCollector:
         """初始化指标注册表与存储结构(仅首次执行)。"""
         if getattr(self, "_initialized", False):
             return
-        self._lock = threading.RLock()
-        # 指标定义: name -> MetricDefinition 信息
-        self._definitions: Dict[str, Dict[str, Any]] = {}
-        # Counter / Gauge 存储: name -> {label_key -> value}
-        self._counters: Dict[str, Dict[Tuple, float]] = defaultdict(dict)
-        self._gauges: Dict[str, Dict[Tuple, float]] = defaultdict(dict)
-        # Histogram 存储: name -> {label_key -> {"buckets": [counts], "sum": float, "count": int}}
-        self._histograms: Dict[str, Dict[Tuple, Dict[str, Any]]] = defaultdict(dict)
-        # 注册预定义指标
-        self._register_default_metrics()
-        self._initialized = True
+        # 使用双重检查锁定,防止多线程下重复初始化
+        with self._instance_lock:
+            if getattr(self, "_initialized", False):
+                return
+            self._lock = threading.RLock()
+            # 指标定义: name -> MetricDefinition 信息
+            self._definitions: Dict[str, Dict[str, Any]] = {}
+            # Counter / Gauge 存储: name -> {label_key -> value}
+            self._counters: Dict[str, Dict[Tuple, float]] = defaultdict(dict)
+            self._gauges: Dict[str, Dict[Tuple, float]] = defaultdict(dict)
+            # Histogram 存储: name -> {label_key -> {"buckets": [counts], "sum": float, "count": int}}
+            self._histograms: Dict[str, Dict[Tuple, Dict[str, Any]]] = defaultdict(dict)
+            # 注册预定义指标
+            self._register_default_metrics()
+            self._initialized = True
 
     # ==================== 指标注册 ====================
 
@@ -170,7 +199,7 @@ class MetricsCollector:
         # ---- Histogram ----
         self._register("rag_query_latency_seconds", _TYPE_HISTOGRAM,
                        "RAG query latency in seconds",
-                       buckets=(0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0))
+                       buckets=_DEFAULT_HISTOGRAM_BUCKETS)
 
         # ---- Gauge ----
         self._register("rag_chunks_count", _TYPE_GAUGE,
@@ -207,6 +236,7 @@ class MetricsCollector:
             "buckets": tuple(buckets),
         }
 
+    @silent(default=None)
     def register(
         self,
         name: str,
@@ -227,17 +257,14 @@ class MetricsCollector:
             label_names: 标签名元组
             buckets: 直方图桶边界(histogram 类型专用)
         """
-        try:
-            with self._lock:
-                if name in self._definitions:
-                    return
-                self._register(name, metric_type, help_text, label_names, buckets)
-        except Exception:
-            # 静默降级:注册失败不影响业务
-            pass
+        with self._lock:
+            if name in self._definitions:
+                return
+            self._register(name, metric_type, help_text, label_names, buckets)
 
     # ==================== Counter 操作 ====================
 
+    @silent(default=None)
     def inc_counter(
         self,
         name: str,
@@ -252,20 +279,17 @@ class MetricsCollector:
             value: 增量值(默认 1.0,必须为正数)
             labels: 标签字典(可选)
         """
-        try:
-            if value < 0:
-                return  # Counter 不允许递减
-            key = _labels_to_key(labels)
-            with self._lock:
-                self._ensure_registered(name, _TYPE_COUNTER)
-                current = self._counters[name].get(key, 0.0)
-                self._counters[name][key] = current + value
-        except Exception:
-            # 静默降级:计数失败不影响业务
-            pass
+        if value < 0:
+            return  # Counter 不允许递减
+        key = _labels_to_key(labels)
+        with self._lock:
+            self._ensure_registered(name, _TYPE_COUNTER)
+            current = self._counters[name].get(key, 0.0)
+            self._counters[name][key] = current + value
 
     # ==================== Gauge 操作 ====================
 
+    @silent(default=None)
     def set_gauge(
         self,
         name: str,
@@ -280,14 +304,12 @@ class MetricsCollector:
             value: 当前值
             labels: 标签字典(可选)
         """
-        try:
-            key = _labels_to_key(labels)
-            with self._lock:
-                self._ensure_registered(name, _TYPE_GAUGE)
-                self._gauges[name][key] = float(value)
-        except Exception:
-            pass
+        key = _labels_to_key(labels)
+        with self._lock:
+            self._ensure_registered(name, _TYPE_GAUGE)
+            self._gauges[name][key] = float(value)
 
+    @silent(default=None)
     def inc_gauge(
         self,
         name: str,
@@ -302,17 +324,15 @@ class MetricsCollector:
             value: 增量值
             labels: 标签字典(可选)
         """
-        try:
-            key = _labels_to_key(labels)
-            with self._lock:
-                self._ensure_registered(name, _TYPE_GAUGE)
-                current = self._gauges[name].get(key, 0.0)
-                self._gauges[name][key] = current + value
-        except Exception:
-            pass
+        key = _labels_to_key(labels)
+        with self._lock:
+            self._ensure_registered(name, _TYPE_GAUGE)
+            current = self._gauges[name].get(key, 0.0)
+            self._gauges[name][key] = current + value
 
     # ==================== Histogram 操作 ====================
 
+    @silent(default=None)
     def observe_histogram(
         self,
         name: str,
@@ -327,27 +347,24 @@ class MetricsCollector:
             value: 观测值(如延迟秒数)
             labels: 标签字典(可选)
         """
-        try:
-            key = _labels_to_key(labels)
-            with self._lock:
-                self._ensure_registered(name, _TYPE_HISTOGRAM)
-                buckets: Tuple[float, ...] = self._definitions[name]["buckets"]
-                # 获取或初始化该标签组合的直方图状态
-                if key not in self._histograms[name]:
-                    self._histograms[name][key] = {
-                        "buckets": [0] * len(buckets),
-                        "sum": 0.0,
-                        "count": 0,
-                    }
-                state = self._histograms[name][key]
-                # 累加到所有 >= value 的桶(累积分布)
-                for i, bound in enumerate(buckets):
-                    if value <= bound:
-                        state["buckets"][i] += 1
-                state["sum"] += value
-                state["count"] += 1
-        except Exception:
-            pass
+        key = _labels_to_key(labels)
+        with self._lock:
+            self._ensure_registered(name, _TYPE_HISTOGRAM)
+            buckets: Tuple[float, ...] = self._definitions[name]["buckets"]
+            # 获取或初始化该标签组合的直方图状态
+            if key not in self._histograms[name]:
+                self._histograms[name][key] = {
+                    "buckets": [0] * len(buckets),
+                    "sum": 0.0,
+                    "count": 0,
+                }
+            state = self._histograms[name][key]
+            # 累加到所有 >= value 的桶(累积分布)
+            for i, bound in enumerate(buckets):
+                if value <= bound:
+                    state["buckets"][i] += 1
+            state["sum"] += value
+            state["count"] += 1
 
     # ==================== 内部辅助 ====================
 
@@ -363,7 +380,7 @@ class MetricsCollector:
         """
         if name not in self._definitions:
             buckets = () if expected_type != _TYPE_HISTOGRAM else \
-                (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0)
+                _DEFAULT_HISTOGRAM_BUCKETS
             self._register(
                 name, expected_type,
                 help_text=f"Auto-registered metric: {name}",
@@ -373,6 +390,7 @@ class MetricsCollector:
 
     # ==================== 指标查询 ====================
 
+    @silent(default={})
     def get_metrics(self) -> Dict[str, Any]:
         """
         获取所有指标的字典快照。
@@ -399,51 +417,49 @@ class MetricsCollector:
                     ...
                 }
         """
-        try:
-            with self._lock:
-                result: Dict[str, Any] = {}
-                for name, defn in self._definitions.items():
-                    mtype = defn["type"]
-                    entry: Dict[str, Any] = {
-                        "type": mtype,
-                        "help": defn["help"],
-                        "values": [],
-                    }
-                    if mtype == _TYPE_COUNTER:
-                        for label_key, val in sorted(
-                            self._counters.get(name, {}).items()
-                        ):
-                            entry["values"].append({
-                                "labels": dict(label_key),
-                                "value": val,
-                            })
-                    elif mtype == _TYPE_GAUGE:
-                        for label_key, val in sorted(
-                            self._gauges.get(name, {}).items()
-                        ):
-                            entry["values"].append({
-                                "labels": dict(label_key),
-                                "value": val,
-                            })
-                    elif mtype == _TYPE_HISTOGRAM:
-                        buckets = defn["buckets"]
-                        for label_key, state in sorted(
-                            self._histograms.get(name, {}).items()
-                        ):
-                            bucket_dict = {}
-                            for i, bound in enumerate(buckets):
-                                bucket_dict[str(bound)] = state["buckets"][i]
-                            entry["values"].append({
-                                "labels": dict(label_key),
-                                "buckets": bucket_dict,
-                                "sum": state["sum"],
-                                "count": state["count"],
-                            })
-                    result[name] = entry
-                return result
-        except Exception:
-            return {}
+        with self._lock:
+            result: Dict[str, Any] = {}
+            for name, defn in self._definitions.items():
+                mtype = defn["type"]
+                entry: Dict[str, Any] = {
+                    "type": mtype,
+                    "help": defn["help"],
+                    "values": [],
+                }
+                if mtype == _TYPE_COUNTER:
+                    for label_key, val in sorted(
+                        self._counters.get(name, {}).items()
+                    ):
+                        entry["values"].append({
+                            "labels": dict(label_key),
+                            "value": val,
+                        })
+                elif mtype == _TYPE_GAUGE:
+                    for label_key, val in sorted(
+                        self._gauges.get(name, {}).items()
+                    ):
+                        entry["values"].append({
+                            "labels": dict(label_key),
+                            "value": val,
+                        })
+                elif mtype == _TYPE_HISTOGRAM:
+                    buckets = defn["buckets"]
+                    for label_key, state in sorted(
+                        self._histograms.get(name, {}).items()
+                    ):
+                        bucket_dict = {}
+                        for i, bound in enumerate(buckets):
+                            bucket_dict[str(bound)] = state["buckets"][i]
+                        entry["values"].append({
+                            "labels": dict(label_key),
+                            "buckets": bucket_dict,
+                            "sum": state["sum"],
+                            "count": state["count"],
+                        })
+                result[name] = entry
+            return result
 
+    @silent(default="")
     def get_prometheus_text(self) -> str:
         """
         生成 Prometheus exposition 格式文本。
@@ -453,32 +469,33 @@ class MetricsCollector:
         Returns:
             Prometheus 格式的多行文本
         """
-        try:
-            with self._lock:
-                lines: List[str] = []
-                for name in sorted(self._definitions.keys()):
-                    defn = self._definitions[name]
-                    mtype = defn["type"]
-                    help_text = defn["help"]
-                    # HELP 与 TYPE 行
-                    lines.append(f"# HELP {name} {help_text}")
-                    lines.append(f"# TYPE {name} {mtype}")
+        with self._lock:
+            lines: List[str] = []
+            for name in sorted(self._definitions.keys()):
+                defn = self._definitions[name]
+                mtype = defn["type"]
+                help_text = defn["help"]
+                # HELP 与 TYPE 行
+                lines.append(f"# HELP {name} {help_text}")
+                lines.append(f"# TYPE {name} {mtype}")
 
-                    if mtype == _TYPE_COUNTER:
-                        self._emit_counter(name, lines)
-                    elif mtype == _TYPE_GAUGE:
-                        self._emit_gauge(name, lines)
-                    elif mtype == _TYPE_HISTOGRAM:
-                        self._emit_histogram(name, defn, lines)
-                    # 指标组之间空行分隔
-                    lines.append("")
-                return "\n".join(lines).rstrip() + "\n"
-        except Exception:
-            return ""
+                if mtype == _TYPE_COUNTER:
+                    self._emit_counter(name, lines)
+                elif mtype == _TYPE_GAUGE:
+                    self._emit_gauge(name, lines)
+                elif mtype == _TYPE_HISTOGRAM:
+                    self._emit_histogram(name, defn, lines)
+                # 指标组之间空行分隔
+                lines.append("")
+            return "\n".join(lines).rstrip() + "\n"
 
-    def _emit_counter(self, name: str, lines: List[str]) -> None:
-        """输出 Counter 指标行。"""
-        data = self._counters.get(name, {})
+    def _emit_simple_metric(
+        self,
+        name: str,
+        data: Dict[Tuple, float],
+        lines: List[str],
+    ) -> None:
+        """输出 Counter / Gauge 指标行(逻辑相同,合并实现)。"""
         if not data:
             # 无数据时输出零值
             lines.append(f"{name} 0")
@@ -487,15 +504,13 @@ class MetricsCollector:
             val = data[label_key]
             lines.append(f"{name}{_format_labels(label_key)} {_format_value(val)}")
 
+    def _emit_counter(self, name: str, lines: List[str]) -> None:
+        """输出 Counter 指标行。"""
+        self._emit_simple_metric(name, self._counters.get(name, {}), lines)
+
     def _emit_gauge(self, name: str, lines: List[str]) -> None:
         """输出 Gauge 指标行。"""
-        data = self._gauges.get(name, {})
-        if not data:
-            lines.append(f"{name} 0")
-            return
-        for label_key in sorted(data.keys()):
-            val = data[label_key]
-            lines.append(f"{name}{_format_labels(label_key)} {_format_value(val)}")
+        self._emit_simple_metric(name, self._gauges.get(name, {}), lines)
 
     def _emit_histogram(
         self,
@@ -568,19 +583,17 @@ class MetricsCollector:
 
     # ==================== 管理接口 ====================
 
+    @silent(default=None)
     def reset(self) -> None:
         """
         清空所有指标值(保留指标定义)。
 
         主要用于测试场景重置状态。
         """
-        try:
-            with self._lock:
-                self._counters.clear()
-                self._gauges.clear()
-                self._histograms.clear()
-        except Exception:
-            pass
+        with self._lock:
+            self._counters.clear()
+            self._gauges.clear()
+            self._histograms.clear()
 
     @classmethod
     def _reset_singleton(cls) -> None:

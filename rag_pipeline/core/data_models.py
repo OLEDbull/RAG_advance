@@ -17,6 +17,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+import copy
 
 from .utils import generate_id
 
@@ -93,6 +94,15 @@ class Chunk:
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为字典(embedding 字段不序列化,避免过大)。"""
+        # embedding 可能是 numpy 数组或 Python list,需兼容处理
+        if self.embedding is not None:
+            if hasattr(self.embedding, "tolist"):
+                emb_serialized = self.embedding.tolist()
+            else:
+                emb_serialized = list(self.embedding)
+        else:
+            emb_serialized = None
+
         return {
             "chunk_id": self.chunk_id,
             "doc_id": self.doc_id,
@@ -104,6 +114,7 @@ class Chunk:
             "structure_type": self.structure_type,
             "metadata": self.metadata,
             "has_embedding": self.embedding is not None,
+            "embedding": emb_serialized,
             "schema_version": self.schema_version,
         }
 
@@ -265,6 +276,8 @@ class EvaluationMetrics:
             f"答案正确性(Correctness):  {self.answer_correctness:.4f}",
         ]
         for name, value in self.custom_metrics.items():
+            if not isinstance(value, (int, float)):
+                continue
             lines.append(f"{name}: {value:.4f}")
         return "\n".join(lines)
 
@@ -321,3 +334,100 @@ class PipelineContext:
             "cache_hit": self.cache_hit,
             "trace_id": self.trace_id,
         }
+
+
+@dataclass
+class Memory:
+    """
+    记忆条目:短期记忆和长期记忆的统一数据结构。
+
+    短期记忆(memory_type="short"):
+    - 关联特定会话(session_id),记录对话中的关键信息
+    - TTL 过期后自动清理
+
+    长期记忆(memory_type="long"):
+    - 跨会话共享,从高价值问答中提取
+    - 基于重要性评分和时效性检索
+
+    Attributes:
+        content: 记忆内容文本
+        memory_type: 记忆类型(short/long)
+        memory_id: 记忆唯一标识(自动生成)
+        session_id: 关联会话 ID(短期记忆必填,长期记忆为空)
+        importance: 重要性分数 0-1(越高越重要)
+        created_at: 创建时间(ISO 格式)
+        expires_at: 过期时间(ISO 格式,空表示永不过期)
+        metadata: 附加元数据(来源、关键词等)
+        schema_version: 数据模型版本号
+    """
+
+    content: str
+    memory_type: str = "short"
+    memory_id: str = field(default_factory=generate_id)
+    session_id: str = ""
+    importance: float = 0.5
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    expires_at: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    schema_version: int = 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "memory_id": self.memory_id,
+            "content": self.content,
+            "memory_type": self.memory_type,
+            "session_id": self.session_id,
+            "importance": self.importance,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "metadata": self.metadata,
+            "schema_version": self.schema_version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Memory":
+        """从字典反序列化。"""
+        return cls(
+            content=data.get("content", ""),
+            memory_type=data.get("memory_type", "short"),
+            memory_id=data.get("memory_id", generate_id()),
+            session_id=data.get("session_id", ""),
+            importance=data.get("importance", 0.5),
+            created_at=data.get("created_at", datetime.now().isoformat()),
+            expires_at=data.get("expires_at", ""),
+            metadata=data.get("metadata", {}),
+            schema_version=data.get("schema_version", 1),
+        )
+
+    @property
+    def is_expired(self) -> bool:
+        """检查记忆是否已过期。"""
+        if not self.expires_at:
+            return False
+        try:
+            return datetime.now().isoformat() > self.expires_at
+        except Exception:
+            return False
+
+
+def clone_chunk_with_metadata(chunk: Chunk, **extra: Any) -> Chunk:
+    """
+    浅拷贝 Chunk 并扩展其 metadata 字段。
+
+    统一了 cross_encoder_reranker / noise_filter 中重复的:
+        new_chunk = copy.copy(item.chunk)
+        new_chunk.metadata = dict(item.chunk.metadata)
+        new_chunk.metadata["_xxx"] = ...
+
+    Args:
+        chunk: 原始 Chunk 对象
+        **extra: 要注入到 metadata 中的键值对
+
+    Returns:
+        新的 Chunk 对象,metadata 为原 metadata 的副本并合并 extra
+    """
+    new_chunk = copy.copy(chunk)
+    new_chunk.metadata = dict(chunk.metadata)
+    new_chunk.metadata.update(extra)
+    return new_chunk

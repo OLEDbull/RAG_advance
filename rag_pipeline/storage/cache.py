@@ -18,8 +18,10 @@
 """
 
 import hashlib
+import sys
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -79,6 +81,10 @@ class CacheManager:
     DEFAULT_TTL_EMBEDDING = 86400    # L2: 24 小时
     DEFAULT_TTL_RETRIEVAL = 1800     # L3: 30 分钟
 
+    # 默认容量上限(可通过构造函数或 Settings 覆盖)
+    _DEFAULT_MAX_ENTRIES = 5000          # 最大条目数
+    _DEFAULT_MAX_BYTES = 256 * 1024 * 1024  # 最大内存 256MB
+
     # 过期清理触发阈值(条目数超过此值时触发清理)
     _CLEANUP_THRESHOLD = 5000
 
@@ -88,6 +94,8 @@ class CacheManager:
         ttl_response: int = 0,
         ttl_embedding: int = 0,
         ttl_retrieval: int = 0,
+        max_entries: int = 0,
+        max_bytes: int = 0,
     ) -> None:
         """
         初始化缓存管理器。
@@ -98,6 +106,8 @@ class CacheManager:
             ttl_response: L1 响应缓存 TTL(秒),为 0 时从配置读取
             ttl_embedding: L2 Embedding 缓存 TTL(秒),为 0 时从配置读取
             ttl_retrieval: L3 检索缓存 TTL(秒),为 0 时从配置读取
+            max_entries: 每层最大条目数,为 0 时从配置读取
+            max_bytes: 每层最大内存字节,为 0 时从配置读取
         """
         self.logger = get_logger(self.__class__.__name__)
         self._lock = threading.Lock()
@@ -116,10 +126,21 @@ class CacheManager:
             "cache_ttl_retrieval", self.DEFAULT_TTL_RETRIEVAL,
         )
 
-        # 三级缓存存储: key -> _CacheEntry
-        self._response_cache: Dict[str, _CacheEntry] = {}
-        self._embedding_cache: Dict[str, _CacheEntry] = {}
-        self._retrieval_cache: Dict[str, _CacheEntry] = {}
+        # 容量上限(优先构造参数,其次 Settings,最后默认值)
+        self._max_entries = max_entries or self._get_ttl_from_settings(
+            "cache_max_entries", self._DEFAULT_MAX_ENTRIES,
+        )
+        self._max_bytes = max_bytes or self._get_ttl_from_settings(
+            "cache_max_bytes", self._DEFAULT_MAX_BYTES,
+        )
+
+        # 三级缓存存储: key -> _CacheEntry (OrderedDict 支持 LRU)
+        self._response_cache: "OrderedDict[str, _CacheEntry]" = OrderedDict()
+        self._embedding_cache: "OrderedDict[str, _CacheEntry]" = OrderedDict()
+        self._retrieval_cache: "OrderedDict[str, _CacheEntry]" = OrderedDict()
+
+        # 增量字节计数器: 避免每次 set 时全量遍历求和(O(1) 而非 O(n))
+        self._bytes_used: Dict[str, int] = {"l1": 0, "l2": 0, "l3": 0}
 
         # 统计计数器
         self._stats: Dict[str, int] = {
@@ -129,9 +150,11 @@ class CacheManager:
         }
 
         self.logger.debug(
-            "CacheManager 初始化 | model=%s | TTL(L1=%ds, L2=%ds, L3=%ds)",
+            "CacheManager 初始化 | model=%s | TTL(L1=%ds, L2=%ds, L3=%ds) | "
+            "容量(max_entries=%d, max_bytes=%dMB)",
             self._embedding_model,
             self._ttl_response, self._ttl_embedding, self._ttl_retrieval,
+            self._max_entries, self._max_bytes // (1024 * 1024),
         )
 
     # ==================== 配置读取 ====================
@@ -286,13 +309,17 @@ class CacheManager:
                 return None
 
             if entry.is_expired():
-                # 惰性淘汰过期条目
+                # 惰性淘汰过期条目,同步扣减增量字节计数器
                 del cache[key]
+                self._bytes_used[level] -= self._estimate_size(entry.value)
                 self._stats[f"{level}_evictions"] += 1
                 self._stats[f"{level}_misses"] += 1
                 return None
 
             self._stats[f"{level}_hits"] += 1
+            # LRU: 命中时移到末尾(标记为最近使用)
+            if isinstance(cache, OrderedDict):
+                cache.move_to_end(key)
             return entry.value
 
     def _set_entry(
@@ -304,7 +331,14 @@ class CacheManager:
         level: str,
     ) -> None:
         """
-        通用缓存写入(带定期清理触发)。
+        通用缓存写入(带 LRU 淘汰与定期清理触发)。
+
+        使用增量字节计数器(_bytes_used)进行容量控制,
+        避免每次写入时全量遍历求和(O(1) 而非 O(n))。
+
+        在写入后执行两级容量控制:
+        1. 条目数上限(_max_entries):超过时按 LRU 淘汰最旧条目
+        2. 字节级内存上限(_max_bytes):超过时按 LRU 继续淘汰最旧条目
 
         Args:
             cache: 缓存字典
@@ -314,8 +348,28 @@ class CacheManager:
             level: 缓存层级标识(l1/l2/l3)
         """
         with self._lock:
-            cache[key] = _CacheEntry(value, ttl)
+            # LRU: 若 key 已存在,先扣减旧条目字节再移除
+            if key in cache:
+                old_entry = cache.pop(key)
+                self._bytes_used[level] -= self._estimate_size(old_entry.value)
+
+            # 写入新条目并累加字节计数
+            new_entry = _CacheEntry(value, ttl)
+            cache[key] = new_entry
+            self._bytes_used[level] += self._estimate_size(value)
             self._stats[f"{level}_sets"] += 1
+
+            # LRU 淘汰: 超过最大条目数时淘汰最旧的条目
+            while len(cache) > self._max_entries:
+                _, evicted = cache.popitem(last=False)
+                self._bytes_used[level] -= self._estimate_size(evicted.value)
+                self._stats[f"{level}_evictions"] += 1
+
+            # 字节级内存上限: 超过 _max_bytes 时按 LRU 继续淘汰(增量计数,O(1))
+            while self._bytes_used[level] > self._max_bytes and cache:
+                _, evicted = cache.popitem(last=False)
+                self._bytes_used[level] -= self._estimate_size(evicted.value)
+                self._stats[f"{level}_evictions"] += 1
 
             # 达到阈值时触发过期清理,避免内存无限增长
             if len(cache) > self._CLEANUP_THRESHOLD:
@@ -340,7 +394,8 @@ class CacheManager:
             k for k, v in cache.items() if v.is_expired()
         ]
         for k in expired_keys:
-            del cache[k]
+            entry = cache.pop(k)
+            self._bytes_used[level] -= self._estimate_size(entry.value)
         self._stats[f"{level}_evictions"] += len(expired_keys)
         if expired_keys:
             self.logger.debug(
@@ -348,20 +403,97 @@ class CacheManager:
             )
         return len(expired_keys)
 
+    def _estimate_size(self, value: Any) -> int:
+        """
+        估算缓存值的字节大小。
+
+        用于字节级内存上限控制,对 numpy 数组使用 nbytes,
+        其他类型使用 sys.getsizeof 估算。
+
+        Args:
+            value: 缓存值
+
+        Returns:
+            估算的字节大小
+        """
+        try:
+            if isinstance(value, np.ndarray):
+                return value.nbytes
+            return sys.getsizeof(value)
+        except Exception as e:
+            self.logger.debug("估算缓存值大小失败: %s", e)
+            return 0
+
+    def _cache_bytes(self, cache: Dict[str, _CacheEntry]) -> int:
+        """
+        估算缓存当前占用的总字节数(仅用于调试/统计校验)。
+
+        .. deprecated::
+            热路径(_set_entry)已改用增量计数器 _bytes_used,
+            此方法仅保留用于 stats 校验和调试。
+
+        Args:
+            cache: 缓存字典
+
+        Returns:
+            总字节数估算值
+        """
+        return sum(self._estimate_size(entry.value) for entry in cache.values())
+
     # ==================== 管理方法 ====================
+
+    def _clear_levels(self, levels: List[str]) -> Dict[str, int]:
+        """
+        通用: 清空指定层级缓存(统一四个 clear_* 方法的模板)。
+
+        模板: len → clear → 累加 evictions 统计 → 重置字节计数器,返回各层清除条目数。
+        调用方负责持锁与日志输出。
+
+        Args:
+            levels: 待清空的层级标识列表(l1/l2/l3)
+
+        Returns:
+            {level: cleared_count} 字典
+        """
+        cache_map = {
+            "l1": self._response_cache,
+            "l2": self._embedding_cache,
+            "l3": self._retrieval_cache,
+        }
+        counts: Dict[str, int] = {}
+        for level in levels:
+            cache = cache_map.get(level)
+            if cache is None:
+                continue
+            count = len(cache)
+            cache.clear()
+            self._bytes_used[level] = 0
+            self._stats[f"{level}_evictions"] += count
+            counts[level] = count
+        return counts
 
     def clear_all(self) -> None:
         """清空所有层级缓存。"""
         with self._lock:
-            l1_count = len(self._response_cache)
-            l2_count = len(self._embedding_cache)
-            l3_count = len(self._retrieval_cache)
-            self._response_cache.clear()
-            self._embedding_cache.clear()
-            self._retrieval_cache.clear()
+            counts = self._clear_levels(["l1", "l2", "l3"])
             self.logger.info(
                 "清空所有缓存: L1=%d, L2=%d, L3=%d",
-                l1_count, l2_count, l3_count,
+                counts.get("l1", 0), counts.get("l2", 0), counts.get("l3", 0),
+            )
+
+    def clear_l2_only(self) -> None:
+        """仅清除 L2 Embedding 缓存。"""
+        with self._lock:
+            counts = self._clear_levels(["l2"])
+            self.logger.info("L2 Embedding 缓存已清除: %d 条", counts.get("l2", 0))
+
+    def clear_l1_l3(self) -> None:
+        """清除 L1 响应缓存和 L3 检索缓存，保留 L2 Embedding 缓存。"""
+        with self._lock:
+            counts = self._clear_levels(["l1", "l3"])
+            self.logger.info(
+                "L1+L3 缓存已清除: L1=%d, L3=%d",
+                counts.get("l1", 0), counts.get("l3", 0),
             )
 
     def clear_level(self, level: str) -> None:
@@ -372,25 +504,18 @@ class CacheManager:
             level: 缓存层级(l1/l2/l3 或 response/embedding/retrieval)
         """
         level_map = {
-            "l1": "response", "response": "response",
-            "l2": "embedding", "embedding": "embedding",
-            "l3": "retrieval", "retrieval": "retrieval",
+            "l1": ("l1", "response"), "response": ("l1", "response"),
+            "l2": ("l2", "embedding"), "embedding": ("l2", "embedding"),
+            "l3": ("l3", "retrieval"), "retrieval": ("l3", "retrieval"),
         }
-        target = level_map.get(level.lower(), level.lower())
+        mapping = level_map.get(level.lower())
+        if mapping is None:
+            self.logger.warning("未知缓存层级: %s", level)
+            return
+        key, name = mapping
         with self._lock:
-            if target == "response":
-                count = len(self._response_cache)
-                self._response_cache.clear()
-            elif target == "embedding":
-                count = len(self._embedding_cache)
-                self._embedding_cache.clear()
-            elif target == "retrieval":
-                count = len(self._retrieval_cache)
-                self._retrieval_cache.clear()
-            else:
-                self.logger.warning("未知缓存层级: %s", level)
-                return
-            self.logger.info("清空 %s 缓存: %d 条", target, count)
+            counts = self._clear_levels([key])
+            self.logger.info("清空 %s 缓存: %d 条", name, counts.get(key, 0))
 
     def stats(self) -> Dict[str, Any]:
         """
@@ -420,6 +545,9 @@ class CacheManager:
                     "sets": self._stats[f"{level_prefix}_sets"],
                     "evictions": self._stats[f"{level_prefix}_evictions"],
                     "hit_rate": round(hit_rate, 2),
+                    "bytes_used": self._bytes_used[level_prefix],
+                    "max_entries": self._max_entries,
+                    "max_bytes": self._max_bytes,
                 }
 
             # 汇总

@@ -33,14 +33,16 @@ class StructureExtractor:
     # Markdown 标题正则:# ~ ######
     _MD_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 
-    # 中文编号标题:一、二、第一章、第一节
+    # 中文编号标题:一、二、第一章、第一节、第一部分
+    # 注意:"部分"是双字符后缀,必须用交替匹配,不能放入字符类
     _CN_HEADING = re.compile(
-        r"^(第[一二三四五六七八九十百]+[章节条款项部分]|"
+        r"^(第[一二三四五六七八九十百]+(?:部分|[章节条款项])|"
         r"[一二三四五六七八九十]+[、.．])\s*(.+)$"
     )
 
-    # 数字编号标题:1. 1.1 1.1.1
-    _NUM_HEADING = re.compile(r"^(\d+(?:\.\d+)*)[.、]\s+(.+)$")
+    # 数字编号标题:1. 1.1 1.1.1  1.1 Title(无尾部分隔符的多级编号也允许)
+    # 尾部分隔符([.、])可选,支持 "1.1 系统架构" 和 "1.1. 系统架构" 两种格式
+    _NUM_HEADING = re.compile(r"^(\d+(?:\.\d+)*)(?:[.、])?\s+(.+)$")
 
     # 表格行:| col1 | col2 |
     _TABLE_ROW = re.compile(r"^\|.*\|$")
@@ -138,14 +140,19 @@ class StructureExtractor:
         if self.extract_tables and self._is_table(lines):
             return "table", None, self._extract_table_meta(lines)
 
-        # 3. 标题检测
+        # 3. 列表检测(提前到标题前,避免数字编号列表被误判为标题)
+        #    仅当首行是列表项时才优先判定为列表,否则保留标题优先级
+        list_info = self._detect_list(lines)
+        if list_info and (self._UNORDERED_LIST.match(first_line) or self._ORDERED_LIST.match(first_line)):
+            return "list", None, list_info
+
+        # 4. 标题检测
         if self.extract_headings:
             heading = self._detect_heading(first_line)
             if heading:
                 return "heading", heading[0], {"heading_text": heading[1]}
 
-        # 4. 列表检测
-        list_info = self._detect_list(lines)
+        # 5. 列表检测(兜底:首行非列表项但整体为列表结构)
         if list_info:
             return "list", None, list_info
 
@@ -175,7 +182,9 @@ class StructureExtractor:
             if m:
                 # 根据编号推断层级
                 prefix = m.group(1)
-                if "章" in prefix:
+                if "部分" in prefix:
+                    level = 1  # "部分"是最高层级
+                elif "章" in prefix:
                     level = 1
                 elif "节" in prefix:
                     level = 2
@@ -279,7 +288,9 @@ class StructureExtractor:
         # 弹出同级或更深层级的标题
         while stack and stack[-1][0] >= level:
             stack.pop()
-        stack.append((level, chunk.chunk_index, chunk.content.split("\n")[0].strip()))
+        # 使用已提取的干净标题文本(不含 #、编号等标记),避免污染 heading_path
+        heading_text = chunk.metadata.get("heading_text", chunk.content.split("\n")[0].strip())
+        stack.append((level, chunk.chunk_index, heading_text))
         return stack
 
     def _collect_stats(self, chunks: List[Chunk]) -> dict:

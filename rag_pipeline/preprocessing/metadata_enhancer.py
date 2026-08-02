@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import List, Dict, Any
 
 from rag_pipeline.config import get_logger
-from rag_pipeline.core import Chunk, compute_hash, count_tokens_approx, tokenize_simple
+from rag_pipeline.core import Chunk, compute_hash, count_chinese_chars, count_tokens_approx, tokenize_simple
 
 
 class MetadataEnhancer:
@@ -127,13 +127,17 @@ class MetadataEnhancer:
         """
         从内容中提取页码标记 [[PAGE:N]] 并移除标记文本。
 
+        提取所有页码标记,记录首页码到 page_number,全部页码到 page_numbers,
+        然后移除所有标记文本保持内容干净。
+
         Args:
             chunk: 待处理的 Chunk
         """
-        match = self._PAGE_MARKER.search(chunk.content)
-        if match:
-            page_num = int(match.group(1))
-            chunk.metadata["page_number"] = page_num
+        matches = self._PAGE_MARKER.findall(chunk.content)
+        if matches:
+            page_nums = [int(m) for m in matches]
+            chunk.metadata["page_number"] = page_nums[0]
+            chunk.metadata["page_numbers"] = page_nums
             # 移除标记文本,保持内容干净
             chunk.content = self._PAGE_MARKER.sub("", chunk.content).strip()
             chunk.metadata["has_page_marker"] = True
@@ -160,11 +164,11 @@ class MetadataEnhancer:
             chunk: 待处理的 Chunk
             max_keywords: 最大关键词数量
         """
-        text = chunk.content.lower()
-        if not text:
+        if not chunk.content:
             return
 
         # 使用通用分词器进行中英文分词(英文≥2字符,中文2-gram)
+        # tokenize_simple 内部已对英文 token 转小写,无需在此额外 lower
         words = tokenize_simple(chunk.content)
 
         # 过滤停用词并统计词频
@@ -226,7 +230,7 @@ class MetadataEnhancer:
             return
 
         # 统计中英文字符
-        chinese_chars = sum(1 for ch in content if '\u4e00' <= ch <= '\u9fff')
+        chinese_chars = count_chinese_chars(content)
         english_chars = sum(1 for ch in content if ch.isascii() and ch.isalpha())
         total = chinese_chars + english_chars
 

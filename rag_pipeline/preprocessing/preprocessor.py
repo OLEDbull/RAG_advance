@@ -13,7 +13,7 @@ from typing import List, Optional, Dict, Any
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
     Document, Chunk, DocumentParseError, ChunkingError,
-    PipelineContext, timed,
+    PipelineContext, safe_call, timed,
 )
 from .document_parser import DocumentParserFactory, parse_document
 from .semantic_chunker import SemanticChunker
@@ -50,8 +50,8 @@ class Preprocessor:
 
         # 初始化各子模块
         self.chunker = SemanticChunker(
-            chunk_size=chunk_size or settings.chunk_size,
-            chunk_overlap=chunk_overlap or settings.chunk_overlap,
+            chunk_size=chunk_size if chunk_size is not None else settings.chunk_size,
+            chunk_overlap=chunk_overlap if chunk_overlap is not None else settings.chunk_overlap,
             strategy=chunk_strategy or settings.chunk_strategy,
         )
         self.structure_extractor = StructureExtractor(
@@ -184,6 +184,11 @@ class Preprocessor:
         context.chunks.extend(chunks)
 
         return context
+
+    def close(self) -> None:
+        """释放预处理层占用的资源。"""
+        safe_call(self.chunker, "close", logger=self.logger)
+        self.logger.info("预处理层资源已释放")
 
 
 # ==================== 便捷函数 ====================

@@ -174,7 +174,13 @@ class JWTManager:
     # ==================== 初始化方法 ====================
 
     def _init_hs256(self, secret_key: Optional[str]) -> None:
-        """初始化 HS256 模式。"""
+        """初始化 HS256 模式。
+
+        安全策略:
+        - 优先使用传入的密钥,其次从 RAG_JWT_SECRET 环境变量读取
+        - 生产环境(RAG_ENV=production)未设置密钥时抛出异常,拒绝启动
+        - 非生产环境未设置密钥时生成随机密钥并发出警告
+        """
         # 优先使用传入的密钥，其次从环境变量读取
         if secret_key:
             self._secret_key = secret_key
@@ -183,7 +189,16 @@ class JWTManager:
             if env_key:
                 self._secret_key = env_key
             else:
-                # 生成随机密钥并发出安全警告
+                # 检查是否为生产环境
+                is_production = os.environ.get(
+                    "RAG_ENV", ""
+                ).lower() in ("production", "prod")
+                if is_production:
+                    raise RuntimeError(
+                        "[安全错误] 生产环境(RAG_ENV=production)必须设置 RAG_JWT_SECRET 环境变量。\n"
+                        "  生成方法: python -c \"import secrets; print(secrets.token_hex(32))\""
+                    )
+                # 非生产环境:生成随机密钥并发出安全警告
                 self._secret_key = secrets.token_hex(32)
                 self._warn_random_secret()
 

@@ -19,7 +19,7 @@ import re
 from typing import List, Dict, Any
 
 from rag_pipeline.config import get_logger
-from rag_pipeline.core import Chunk, GenerationError
+from rag_pipeline.core import Chunk, GenerationError, stage_error
 
 
 class CitationTracer:
@@ -65,7 +65,7 @@ class CitationTracer:
         if not answer:
             return self._empty_result(context_chunks)
 
-        try:
+        with stage_error(GenerationError, "引用溯源失败", logger=self.logger):
             # 提取所有引用编号
             citation_nums = self._extract_citations(answer)
 
@@ -108,17 +108,11 @@ class CitationTracer:
             )
             return result
 
-        except Exception as e:
-            raise GenerationError(
-                "引用溯源失败",
-                cause=e,
-            ) from e
-
     def _extract_citations(self, text: str) -> List[int]:
         """
         从文本中提取所有引用编号。
 
-        支持:[1] [2] [1,2] [1-3] [1, 2, 3]
+        支持:[1] [2] [1,2] [1-3] [1, 2, 3] [1-3,5] 等混合格式
 
         Args:
             text: 答案文本
@@ -129,23 +123,25 @@ class CitationTracer:
         numbers = set()
         for match in self._CITATION_PATTERN.finditer(text):
             raw = match.group(1)
-            # 解析范围与逗号分隔
-            parts = re.split(r"[-,，]", raw)
-            if len(parts) == 2 and "-" in raw:
-                # 范围格式 [1-3]
-                try:
-                    start = int(parts[0].strip())
-                    end = int(parts[1].strip())
-                    if start <= end:
-                        for n in range(start, end + 1):
-                            numbers.add(n)
-                except ValueError:
-                    pass
-            else:
-                # 逗号分隔 [1,2,3]
-                for part in parts:
+            # 先按逗号(中英文)拆分,再处理每段中的范围
+            parts = re.split(r"[,，]", raw)
+            for part in parts:
+                part = part.strip()
+                if "-" in part:
+                    # 范围格式 [1-3]
+                    range_parts = part.split("-")
+                    if len(range_parts) == 2:
+                        try:
+                            start = int(range_parts[0].strip())
+                            end = int(range_parts[1].strip())
+                            if start <= end:
+                                for n in range(start, end + 1):
+                                    numbers.add(n)
+                        except ValueError:
+                            pass
+                else:
                     try:
-                        numbers.add(int(part.strip()))
+                        numbers.add(int(part))
                     except ValueError:
                         pass
         return sorted(numbers)

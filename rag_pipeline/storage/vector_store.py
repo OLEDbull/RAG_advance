@@ -25,6 +25,7 @@ from typing import Any, List, Optional, Tuple, Union
 import numpy as np
 
 from rag_pipeline.config import get_logger
+from rag_pipeline.core import safe_unlink
 
 # 尝试导入 FAISS(可选依赖)
 try:
@@ -91,7 +92,10 @@ class VectorStore:
         path: str = "",
     ) -> bool:
         """
-        保存 FAISS 索引与切片元数据到磁盘。
+        保存 FAISS 索引与切片元数据到磁盘(原子写入)。
+
+        先写入临时文件,全部成功后再原子替换目标文件,
+        避免中途崩溃导致索引与切片不一致。
 
         Args:
             faiss_index: FAISS 索引对象(faiss.Index 实例)。
@@ -111,32 +115,49 @@ class VectorStore:
             self.logger.error("创建索引目录失败: %s", e)
             return False
 
-        # 保存切片元数据
+        # 原子写入:先写临时文件,成功后 rename
+        tmp_chunks = chunks_file.with_suffix(".tmp")
+        tmp_index = index_file.with_suffix(".tmp")
+
+        # Step 1: 写入切片元数据到临时文件
         try:
-            with open(chunks_file, "wb") as f:
+            with open(tmp_chunks, "wb") as f:
                 pickle.dump(chunks, f, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as e:
             self.logger.error("保存切片元数据失败: %s", e)
+            self._cleanup_tmp_files(tmp_chunks)
             return False
 
-        # 保存 FAISS 索引
-        if faiss_index is not None:
-            if _HAS_FAISS:
-                try:
-                    faiss.write_index(faiss_index, str(index_file))
-                    self.logger.info(
-                        "FAISS 索引已保存: %s (%d 个向量)",
-                        index_file, faiss_index.ntotal,
-                    )
-                    return True
-                except Exception as e:
-                    self.logger.error("FAISS 索引保存失败: %s", e)
-                    return False
-            else:
-                self.logger.warning(
-                    "FAISS 未安装,无法保存 FAISS 索引对象;仅保存了切片元数据"
+        # Step 2: 写入 FAISS 索引到临时文件
+        if faiss_index is not None and _HAS_FAISS:
+            try:
+                faiss.write_index(faiss_index, str(tmp_index))
+            except Exception as e:
+                self.logger.error("FAISS 索引保存失败: %s", e)
+                self._cleanup_tmp_files(tmp_chunks, tmp_index)
+                return False
+
+        # Step 3: 原子替换
+        try:
+            os.replace(str(tmp_chunks), str(chunks_file))
+        except Exception as e:
+            self.logger.error("切片文件原子替换失败: %s", e)
+            self._cleanup_tmp_files(tmp_chunks, tmp_index)
+            return False
+
+        if faiss_index is not None and _HAS_FAISS:
+            try:
+                os.replace(str(tmp_index), str(index_file))
+                self.logger.info(
+                    "FAISS 索引已保存: %s (%d 个向量)",
+                    index_file, faiss_index.ntotal,
                 )
-                return True
+            except Exception as e:
+                self.logger.error("FAISS 索引文件原子替换失败: %s", e)
+                self._cleanup_tmp_files(tmp_index)
+                return False
+        elif faiss_index is None:
+            self.logger.info("仅保存切片元数据(无 FAISS 索引)")
 
         return True
 
@@ -298,10 +319,7 @@ class VectorStore:
                 dim = faiss_index.d
 
             # 维度校验
-            if new_vectors.shape[1] != dim:
-                self.logger.error(
-                    "向量维度不匹配: 索引=%d, 新增=%d", dim, new_vectors.shape[1],
-                )
+            if not self._validate_dimension(new_vectors.shape[1], dim, "FAISS 索引"):
                 return -1
 
             # 追加向量
@@ -336,11 +354,9 @@ class VectorStore:
 
             if existing_vectors is not None:
                 # 维度校验
-                if existing_vectors.shape[1] != new_vectors.shape[1]:
-                    self.logger.error(
-                        "向量维度不匹配: 已有=%d, 新增=%d",
-                        existing_vectors.shape[1], new_vectors.shape[1],
-                    )
+                if not self._validate_dimension(
+                    new_vectors.shape[1], existing_vectors.shape[1], "已有向量矩阵",
+                ):
                     return -1
                 merged_vectors = np.vstack([existing_vectors, new_vectors])
             else:
@@ -371,6 +387,38 @@ class VectorStore:
 
     # ==================== 辅助方法 ====================
 
+    def _cleanup_tmp_files(self, *paths: Path) -> None:
+        """
+        清理临时文件(忽略不存在或删除失败)。
+
+        统一 save_index 中重复的临时文件清理逻辑,内部使用 safe_unlink 保证安全。
+
+        Args:
+            *paths: 待清理的文件路径列表
+        """
+        for path in paths:
+            if path:
+                safe_unlink(path)
+
+    def _validate_dimension(self, actual: int, expected: int, context: str) -> bool:
+        """
+        校验向量维度是否匹配(统一两处维度校验逻辑)。
+
+        Args:
+            actual: 实际维度
+            expected: 期望维度
+            context: 校验场景描述(用于日志)
+
+        Returns:
+            True 表示维度匹配,False 表示不匹配(已记录错误日志)
+        """
+        if actual != expected:
+            self.logger.error(
+                "向量维度不匹配: %s | 期望=%d, 实际=%d", context, expected, actual,
+            )
+            return False
+        return True
+
     @property
     def has_faiss(self) -> bool:
         """是否可用 FAISS。"""
@@ -391,12 +439,9 @@ class VectorStore:
         """
         cleared = True
         for file_path in [self.index_path, self.chunks_path, self.vectors_path]:
-            if file_path.exists():
-                try:
-                    file_path.unlink()
-                except Exception as e:
-                    self.logger.error("删除文件失败: %s | %s", file_path, e)
-                    cleared = False
+            if file_path.exists() and not safe_unlink(file_path):
+                self.logger.error("删除文件失败: %s", file_path)
+                cleared = False
         if cleared:
             self.logger.info("索引文件已清除: %s", self.index_dir)
         return cleared
@@ -423,15 +468,15 @@ class VectorStore:
                 idx = faiss.read_index(str(self.index_path))
                 info["vector_count"] = idx.ntotal
                 info["dimension"] = idx.d
-            except Exception:
-                pass
+            except Exception as e:
+                self.logger.warning("读取 FAISS 索引信息失败: %s | %s", self.index_path, e)
         elif self.vectors_path.exists():
             try:
                 vecs = np.load(str(self.vectors_path))
                 info["vector_count"] = vecs.shape[0]
                 info["dimension"] = vecs.shape[1] if vecs.ndim > 1 else 0
-            except Exception:
-                pass
+            except Exception as e:
+                self.logger.warning("加载向量矩阵信息失败: %s | %s", self.vectors_path, e)
 
         return info
 

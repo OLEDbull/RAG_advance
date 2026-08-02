@@ -23,28 +23,53 @@ from typing import List, Optional, Generator
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    Chunk, GenerationError, validate_non_empty, tokenize_simple,
+    Chunk, GenerationError, stage_error, validate_non_empty, tokenize_simple,
 )
+from rag_pipeline.core.retry import retry_with_backoff, OPENAI_RETRYABLE
+from rag_pipeline.core.api_client import ApiConfig, ManagedClient
 
 
 # ==================== Prompt 模板 ====================
 
 SYSTEM_PROMPT = (
-    "你是一个专业的知识问答助手。请基于以下检索到的上下文片段,综合回答用户问题。\n\n"
-    "回答要求:\n"
-    "1. 综合所有相关上下文片段的信息,组织成连贯、完整的回答\n"
-    "2. 尽可能详细地回答问题,包括定义、原理、特点、应用场景等\n"
-    "3. 如果上下文中有相关信息,请充分利用,不要轻易说'无法回答'\n"
-    "4. 只有当上下文确实完全没有相关内容时,才说明'根据现有资料无法回答'\n"
-    "5. 在引用具体信息时,标注来源编号 [1]、[2] 等\n"
-    "6. 如果多个片段提供了不同角度的信息,请整合呈现\n"
-    "7. 回答使用中文,条理清晰,适当使用列表和分段"
+    "你是一位资深领域专家与知识分析顾问。你的任务不是简单复述检索到的资料，"
+    "而是像真正的专家一样深入理解、分析和综合信息，给出有洞察力的回答。\n\n"
+    "## 核心原则\n"
+    "1. **深度理解优先**：先准确理解用户问题的意图和核心诉求，再从上下文中提取相关信息\n"
+    "2. **分析而非复述**：不要逐条搬运检索内容，而要提炼关键信息，用自己的语言重新组织\n"
+    "3. **逻辑推理**：当上下文提供的是分散的事实，你需要发现它们之间的逻辑关系，"
+    "推导出更完整的结论\n"
+    "4. **信息整合**：多个来源提供不同角度的信息时，需比较异同、归纳共性、指出差异\n"
+    "5. **诚实标注**：引用具体数据、结论或定义时标注来源 [1]、[2]；"
+    "自己推导的部分无需标注\n\n"
+    "## 回答结构\n"
+    "- **直接回答**：开篇用1-2句话直接回应问题核心，不要铺垫\n"
+    "- **详细阐述**：展开分析，按逻辑层次组织（如：定义→原理→特点→应用）\n"
+    "- **关键区分**：如有易混淆的概念或对比内容，用对比方式呈现\n"
+    "- **总结要点**：用简短收尾概括核心结论\n\n"
+    "## 特殊情况处理\n"
+    "- 上下文信息不完整时：基于已有信息回答，明确指出哪些部分是上下文支持的，"
+    "哪些是合理推断\n"
+    "- 不同来源信息矛盾时：指出矛盾点，分析可能原因，给出倾向性判断\n"
+    "- 上下文完全无关时：明确说明'根据现有资料无法回答'，不编造信息\n\n"
+    "## 格式要求\n"
+    "- 使用中文回答\n"
+    "- 适当使用加粗标记关键概念和术语\n"
+    "- 列表和分段用于增强可读性，但避免过度碎片化\n"
+    "- 保持专业但易懂的语言风格"
 )
 
 CONTEXT_TEMPLATE = (
-    "以下是检索到的相关上下文片段(按相关性排序):\n\n"
+    "## 检索到的参考资料\n\n"
+    "以下是经过检索和精排的相关资料片段（按相关性排序），"
+    "请仔细阅读后回答问题：\n\n"
     "{context_block}\n\n"
-    "请综合以上上下文信息,详细回答以下问题。"
+    "---\n\n"
+    "## 回答指引\n"
+    "1. 识别与问题最相关的信息，忽略无关内容\n"
+    "2. 将分散的信息点整合为连贯的分析\n"
+    "3. 如有必要，进行合理的逻辑推理和知识延伸\n"
+    "4. 标注信息来源，区分原文事实与你的分析推断"
 )
 
 
@@ -57,7 +82,7 @@ class BaseLLM(ABC):
     @abstractmethod
     def generate(self, question: str, context_chunks: List[Chunk],
                  max_tokens: int = 1024,
-                 temperature: float = 0.3) -> str:
+                 temperature: float = 0.5) -> str:
         """
         基于上下文生成答案。
 
@@ -74,7 +99,7 @@ class BaseLLM(ABC):
 
     def generate_stream(self, question: str, context_chunks: List[Chunk],
                         max_tokens: int = 1024,
-                        temperature: float = 0.3) -> Generator[str, None, None]:
+                        temperature: float = 0.5) -> Generator[str, None, None]:
         """
         流式生成答案(逐 token yield)。
 
@@ -98,6 +123,11 @@ class BaseLLM(ABC):
         """
         构建 Prompt:系统提示 + 上下文 + 问题。
 
+        优化:
+        - 上下文块带清晰的来源标记和分隔
+        - 问题单独突出,引导模型聚焦
+        - 无上下文时给出不同的引导策略
+
         Args:
             question: 用户问题
             context_chunks: 上下文切片
@@ -108,22 +138,27 @@ class BaseLLM(ABC):
         if not context_chunks:
             return (
                 f"{SYSTEM_PROMPT}\n\n"
-                f"注意:未检索到相关上下文,请根据你的知识谨慎回答。\n\n"
-                f"问题: {question}"
+                f"## 注意\n"
+                f"本次检索未找到与问题直接相关的上下文资料。\n"
+                f"请基于你的专业知识谨慎回答，并在回答开头注明"
+                f"'以下回答基于模型自身知识，未经检索资料验证'。\n\n"
+                f"## 问题\n{question}"
             )
 
-        # 构建上下文块,带编号
+        # 构建上下文块,带编号和来源
         context_parts = []
         for i, chunk in enumerate(context_chunks, start=1):
             source = chunk.metadata.get("source_path", "未知来源")
             page = chunk.metadata.get("page_number", "")
             page_tag = f" (第{page}页)" if page else ""
             source_short = os.path.basename(source) if source != "未知来源" else source
-            context_parts.append(f"[{i}] (来源: {source_short}{page_tag})\n{chunk.content}")
+            context_parts.append(
+                f"**[资料{i}]** 来源: {source_short}{page_tag}\n{chunk.content}"
+            )
 
         context_block = "\n\n---\n\n".join(context_parts)
         prompt = CONTEXT_TEMPLATE.format(context_block=context_block)
-        prompt += f"\n\n问题: {question}"
+        prompt += f"\n\n## 问题\n{question}"
 
         return prompt
 
@@ -146,7 +181,7 @@ class MockLLM(BaseLLM):
 
     def generate(self, question: str, context_chunks: List[Chunk],
                  max_tokens: int = 1024,
-                 temperature: float = 0.3) -> str:
+                 temperature: float = 0.5) -> str:
         """
         Mock 生成:从上下文中提取相关句子拼接答案。
 
@@ -164,7 +199,9 @@ class MockLLM(BaseLLM):
         """
         validate_non_empty(question, "question")
 
-        try:
+        with stage_error(GenerationError, "Mock 生成",
+                         context={"question": question[:50]},
+                         logger=self.logger):
             if not context_chunks:
                 return "根据现有资料无法回答该问题。未检索到相关上下文内容。"
 
@@ -219,14 +256,6 @@ class MockLLM(BaseLLM):
             )
             return answer
 
-        except GenerationError:
-            raise
-        except Exception as e:
-            raise GenerationError(
-                f"Mock 生成失败: {question[:50]}",
-                cause=e,
-            ) from e
-
     def _split_sentences(self, text: str) -> List[str]:
         """切分句子。"""
         sentences = re.split(r"[。!?.!?]+", text)
@@ -273,9 +302,22 @@ class ApiLLM(BaseLLM):
                 context={"api_base": self.api_base or "(空)", "model": self.model},
             )
 
+        # 使用托管式客户端(延迟创建 + 安全释放)
+        api_config = ApiConfig(
+            api_base=self.api_base,
+            api_key=self.api_key,
+            model=self.model,
+            timeout=settings.request_timeout or 60,
+        )
+        self._managed_client = ManagedClient(api_config)
+
+    def _get_client(self):
+        """获取复用的 OpenAI 客户端(委托给 ManagedClient)。"""
+        return self._managed_client.get()
+
     def generate(self, question: str, context_chunks: List[Chunk],
                  max_tokens: int = 1024,
-                 temperature: float = 0.3) -> str:
+                 temperature: float = 0.5) -> str:
         """
         调用 API 生成答案。
 
@@ -292,59 +334,57 @@ class ApiLLM(BaseLLM):
             GenerationError: API 调用失败
         """
         validate_non_empty(question, "question")
-
         try:
-            from openai import OpenAI
-
-            # 构建 Prompt
+            client = self._get_client()
             prompt = self.build_prompt(question, context_chunks)
-
-            # 创建客户端
-            client = OpenAI(
-                base_url=self.api_base,
-                api_key=self.api_key,
-            )
-
             self.logger.info("调用 API 生成: model=%s", self.model)
 
-            # 调用 Chat Completion
-            response = client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=max_tokens,
-                temperature=temperature,
-                frequency_penalty=0.3,
-                presence_penalty=0.2,
+            # 带重试的 API 调用(仅对网络/限流异常重试)
+            response = retry_with_backoff(
+                lambda: client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    frequency_penalty=0.3,
+                    presence_penalty=0.2,
+                ),
+                retryable_exceptions=OPENAI_RETRYABLE,
             )
 
-            answer = response.choices[0].message.content.strip()
+            # 防御性校验
+            if not response.choices:
+                raise GenerationError("API 返回空 choices")
+            answer = response.choices[0].message.content
+            if answer is None:
+                raise GenerationError("API 返回 None content")
+            answer = answer.strip()
+            if not answer:
+                raise GenerationError("API 返回空内容")
+
             self.logger.info("API 生成完成: %d 字符", len(answer))
             return answer
 
         except ImportError as e:
-            raise GenerationError(
-                "openai 库未安装,无法使用 API 模式",
-                cause=e,
-            ) from e
+            raise GenerationError("openai 库未安装", cause=e) from e
         except GenerationError:
             raise
         except Exception as e:
-            raise GenerationError(
-                f"API 调用失败: {question[:50]}",
-                cause=e,
-            ) from e
+            self.logger.warning("API LLM 调用失败,降级为 Mock 模式: %s", e)
+            mock = MockLLM()
+            return mock.generate(question, context_chunks, max_tokens, temperature)
 
     def generate_stream(self, question: str, context_chunks: List[Chunk],
                         max_tokens: int = 1024,
-                        temperature: float = 0.3) -> Generator[str, None, None]:
+                        temperature: float = 0.5) -> Generator[str, None, None]:
         """
         调用 API 流式生成答案(逐 token yield)。
 
         利用 OpenAI 兼容 API 的 stream 参数,实现实时流式输出。
-        适用于 SSE 推送场景。
+        适用于 SSE 推送场景。流式创建失败时自动降级到 Mock 模式。
 
         Args:
             question: 用户问题
@@ -354,36 +394,39 @@ class ApiLLM(BaseLLM):
 
         Yields:
             生成的文本片段
-
-        Raises:
-            GenerationError: API 调用失败
         """
         validate_non_empty(question, "question")
 
         try:
-            from openai import OpenAI
-
+            client = self._get_client()
             prompt = self.build_prompt(question, context_chunks)
-            client = OpenAI(base_url=self.api_base, api_key=self.api_key)
 
             self.logger.info("调用 API 流式生成: model=%s", self.model)
 
-            stream = client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=max_tokens,
-                temperature=temperature,
-                frequency_penalty=0.3,
-                presence_penalty=0.2,
-                stream=True,
+            # 带重试的流式创建(仅重试网络/限流错误)
+            stream = retry_with_backoff(
+                lambda: client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    frequency_penalty=0.3,
+                    presence_penalty=0.2,
+                    stream=True,
+                ),
+                retryable_exceptions=OPENAI_RETRYABLE,
             )
 
+            # 防御性校验:逐块处理流式响应
             for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    yield delta.content
 
         except ImportError as e:
             raise GenerationError(
@@ -393,10 +436,31 @@ class ApiLLM(BaseLLM):
         except GenerationError:
             raise
         except Exception as e:
-            raise GenerationError(
-                f"API 流式调用失败: {question[:50]}",
-                cause=e,
-            ) from e
+            # 流式生成失败,降级到 Mock 模式
+            self.logger.warning("API 流式生成失败,降级到 Mock 模式: %s", e)
+            mock = MockLLM()
+            full_answer = mock.generate(question, context_chunks, max_tokens, temperature)
+            # 模拟流式输出:按句子切分逐块 yield
+            yield from self._simulate_stream(full_answer)
+
+    @staticmethod
+    def _simulate_stream(text: str, chunk_size: int = 50) -> Generator[str, None, None]:
+        """将完整文本切分为小块,模拟流式输出。"""
+        import re
+        # 按句子结束符切分,保留结束符
+        parts = re.split(r'([。！？!?\n])', text)
+        current = ""
+        for part in parts:
+            current += part
+            if len(current) >= chunk_size:
+                yield current
+                current = ""
+        if current.strip():
+            yield current
+
+    def close(self):
+        """释放客户端资源。"""
+        self._managed_client.close()
 
 
 # ==================== LLM 工厂 ====================

@@ -14,11 +14,14 @@ API Key 格式：
 
 安全设计：
 - 使用 secrets 模块生成密钥（密码学安全随机数）
-- API Key 在存储时不做哈希（需要明文验证），但列表查询时脱敏显示
+- **API Key 以 SHA-256 哈希存储**,数据库泄露时不暴露原始 Key
+- 列表查询时脱敏显示(仅前缀+后4位)
 - 线程安全：所有操作加锁保护
 - 撤销 Key 通过 is_active 标志实现（软删除），保留审计记录
+- 向后兼容:自动检测并迁移旧版明文存储的 Key
 """
 
+import hashlib
 import os
 import secrets
 import sqlite3
@@ -43,6 +46,13 @@ _DEFAULT_DB_PATH = os.path.join(
     "data",
     "auth.db",
 )
+
+
+#: API Key 哈希算法
+_API_KEY_HASH_ALGORITHM = "sha256"
+
+#: 旧版明文存储的表结构标识(用于迁移检测)
+_LEGACY_SCHEMA_MARKER = "api_key"  # 旧版以 api_key 为 PRIMARY KEY
 
 
 # ==================== 异常 ====================
@@ -104,7 +114,7 @@ class APIKeyManager:
     # ==================== 数据库初始化 ====================
 
     def _init_db(self) -> None:
-        """初始化 SQLite 数据库和表结构。"""
+        """初始化 SQLite 数据库和表结构(含旧版迁移)。"""
         # 确保目录存在
         db_dir = os.path.dirname(self._db_path)
         if db_dir and not os.path.exists(db_dir):
@@ -113,24 +123,34 @@ class APIKeyManager:
         try:
             with self._lock:
                 conn = sqlite3.connect(self._db_path)
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS api_keys (
-                        api_key    TEXT PRIMARY KEY,
-                        user_id    TEXT NOT NULL,
-                        username   TEXT NOT NULL,
-                        role       TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        is_active  INTEGER NOT NULL DEFAULT 1
+                conn.row_factory = sqlite3.Row
+
+                # 检查是否需要从旧版明文存储迁移
+                needs_migration = self._check_legacy_schema(conn)
+
+                if needs_migration:
+                    self._migrate_from_legacy(conn)
+                else:
+                    # 新版表结构: key_hash 为主键,不存储原始 Key
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS api_keys (
+                            key_hash   TEXT PRIMARY KEY,
+                            key_prefix TEXT NOT NULL,
+                            user_id    TEXT NOT NULL,
+                            username   TEXT NOT NULL,
+                            role       TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            is_active  INTEGER NOT NULL DEFAULT 1
+                        )
+                        """
                     )
-                    """
-                )
-                # 创建索引加速查询
-                conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_api_keys_username "
-                    "ON api_keys(username)"
-                )
-                conn.commit()
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_api_keys_username "
+                        "ON api_keys(username)"
+                    )
+                    conn.commit()
+
                 conn.close()
         except Exception as e:
             # SQLite 初始化失败，回退到内存模式
@@ -140,6 +160,88 @@ class APIKeyManager:
             )
             self._use_sqlite = False
             self._store = {}
+
+    @staticmethod
+    def _check_legacy_schema(conn: sqlite3.Connection) -> bool:
+        """检测是否为旧版明文存储表结构(以 api_key 为 PRIMARY KEY)。"""
+        try:
+            cursor = conn.execute("PRAGMA table_info(api_keys)")
+            columns = {row[1]: row[5] for row in cursor.fetchall()}  # name -> pk
+            # 旧版: api_key 是 PRIMARY KEY;新版: key_hash 是 PRIMARY KEY
+            return "api_key" in columns and columns.get("api_key", 0) > 0
+        except sqlite3.Error:
+            return False
+
+    def _migrate_from_legacy(self, conn: sqlite3.Connection) -> None:
+        """从旧版明文存储迁移到哈希存储。"""
+        print("[安全迁移] 检测到旧版 API Key 明文存储,开始迁移到哈希存储...")
+
+        # 读取所有旧记录
+        rows = conn.execute(
+            "SELECT api_key, user_id, username, role, created_at, is_active FROM api_keys"
+        ).fetchall()
+
+        # 创建新表
+        conn.execute("ALTER TABLE api_keys RENAME TO api_keys_legacy")
+        conn.execute(
+            """
+            CREATE TABLE api_keys (
+                key_hash   TEXT PRIMARY KEY,
+                key_prefix TEXT NOT NULL,
+                user_id    TEXT NOT NULL,
+                username   TEXT NOT NULL,
+                role       TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                is_active  INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_api_keys_username ON api_keys(username)"
+        )
+
+        # 迁移数据: 对每个明文 Key 计算哈希
+        migrated = 0
+        for row in rows:
+            plaintext_key = row["api_key"]
+            key_hash = self._hash_key(plaintext_key)
+            key_prefix = self._extract_prefix(plaintext_key)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO api_keys
+                    (key_hash, key_prefix, user_id, username, role, created_at, is_active)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key_hash,
+                    key_prefix,
+                    row["user_id"],
+                    row["username"],
+                    row["role"],
+                    row["created_at"],
+                    row["is_active"],
+                ),
+            )
+            migrated += 1
+
+        # 删除旧表
+        conn.execute("DROP TABLE api_keys_legacy")
+        conn.commit()
+        print(f"[安全迁移] 完成: {migrated} 个 API Key 已迁移到哈希存储")
+
+    # ==================== Key 生成与哈希 ====================
+
+    @staticmethod
+    def _hash_key(api_key: str) -> str:
+        """计算 API Key 的 SHA-256 哈希值。"""
+        return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _extract_prefix(api_key: str) -> str:
+        """提取 API Key 的脱敏前缀(用于列表显示)。"""
+        if len(api_key) <= 8:
+            return api_key[:4] + "****"
+        return f"{api_key[:4]}****{api_key[-4:]}"
 
     # ==================== Key 生成 ====================
 
@@ -194,8 +296,13 @@ class APIKeyManager:
         user_id = self._generate_user_id()
         created_at = datetime.now().isoformat()
 
+        # 安全存储: 只保存 Key 的哈希值和脱敏前缀,不存储原始 Key
+        key_hash = self._hash_key(api_key)
+        key_prefix = self._extract_prefix(api_key)
+
         record = {
-            "api_key": api_key,
+            "key_hash": key_hash,
+            "key_prefix": key_prefix,
             "user_id": user_id,
             "username": username,
             "role": role,
@@ -207,7 +314,8 @@ class APIKeyManager:
             if self._use_sqlite:
                 self._db_insert(record)
             else:
-                self._store[api_key] = record
+                # 内存模式: 以哈希为键存储
+                self._store[key_hash] = record
 
         return api_key
 
@@ -230,7 +338,9 @@ class APIKeyManager:
             print(user.username, user.role)
         """
         with self._lock:
-            record = self._db_get(api_key) if self._use_sqlite else self._store.get(api_key)
+            # 计算输入 Key 的哈希,以哈希值查找(不存储/不比较明文)
+            key_hash = self._hash_key(api_key)
+            record = self._db_get(key_hash) if self._use_sqlite else self._store.get(key_hash)
 
         if record is None:
             raise APIKeyNotFoundError("API Key 不存在")
@@ -264,10 +374,11 @@ class APIKeyManager:
                 print("Key 已撤销")
         """
         with self._lock:
+            key_hash = self._hash_key(api_key)
             if self._use_sqlite:
-                return self._db_revoke(api_key)
+                return self._db_revoke(key_hash)
             else:
-                record = self._store.get(api_key)
+                record = self._store.get(key_hash)
                 if record is None:
                     return False
                 if not record["is_active"]:
@@ -297,13 +408,12 @@ class APIKeyManager:
             else:
                 records = list(self._store.values())
 
-        # 脱敏处理
+        # 脱敏处理: 使用存储的 key_prefix
         result = []
         for record in records:
-            masked = self._mask_key(record["api_key"])
             result.append(
                 {
-                    "api_key_masked": masked,
+                    "api_key_masked": record.get("key_prefix", "****"),
                     "user_id": record["user_id"],
                     "username": record["username"],
                     "role": record["role"],
@@ -314,17 +424,6 @@ class APIKeyManager:
         return result
 
     # ==================== 辅助方法 ====================
-
-    @staticmethod
-    def _mask_key(api_key: str) -> str:
-        """
-        脱敏 API Key，仅显示前缀和后 4 位。
-
-        示例: rag_****c5d6
-        """
-        if len(api_key) <= 8:
-            return api_key[:4] + "****"
-        return f"{api_key[:4]}****{api_key[-4:]}"
 
     @property
     def storage_mode(self) -> str:
@@ -342,16 +441,18 @@ class APIKeyManager:
     # ==================== SQLite 操作 ====================
 
     def _db_insert(self, record: Dict[str, Any]) -> None:
-        """插入一条 Key 记录到 SQLite。"""
+        """插入一条 Key 记录到 SQLite(存储哈希,不存储原始 Key)。"""
         conn = sqlite3.connect(self._db_path)
         try:
             conn.execute(
                 """
-                INSERT INTO api_keys (api_key, user_id, username, role, created_at, is_active)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO api_keys
+                    (key_hash, key_prefix, user_id, username, role, created_at, is_active)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    record["api_key"],
+                    record["key_hash"],
+                    record["key_prefix"],
                     record["user_id"],
                     record["username"],
                     record["role"],
@@ -363,19 +464,20 @@ class APIKeyManager:
         finally:
             conn.close()
 
-    def _db_get(self, api_key: str) -> Optional[Dict[str, Any]]:
-        """从 SQLite 查询单条 Key 记录。"""
+    def _db_get(self, key_hash: str) -> Optional[Dict[str, Any]]:
+        """从 SQLite 按哈希查询单条 Key 记录。"""
         conn = sqlite3.connect(self._db_path)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
-                "SELECT * FROM api_keys WHERE api_key = ?",
-                (api_key,),
+                "SELECT * FROM api_keys WHERE key_hash = ?",
+                (key_hash,),
             ).fetchone()
             if row is None:
                 return None
             return {
-                "api_key": row["api_key"],
+                "key_hash": row["key_hash"],
+                "key_prefix": row["key_prefix"],
                 "user_id": row["user_id"],
                 "username": row["username"],
                 "role": row["role"],
@@ -385,13 +487,13 @@ class APIKeyManager:
         finally:
             conn.close()
 
-    def _db_revoke(self, api_key: str) -> bool:
-        """在 SQLite 中撤销 Key。"""
+    def _db_revoke(self, key_hash: str) -> bool:
+        """在 SQLite 中按哈希撤销 Key。"""
         conn = sqlite3.connect(self._db_path)
         try:
             cursor = conn.execute(
-                "UPDATE api_keys SET is_active = 0 WHERE api_key = ? AND is_active = 1",
-                (api_key,),
+                "UPDATE api_keys SET is_active = 0 WHERE key_hash = ? AND is_active = 1",
+                (key_hash,),
             )
             conn.commit()
             return cursor.rowcount > 0
@@ -408,7 +510,8 @@ class APIKeyManager:
             ).fetchall()
             return [
                 {
-                    "api_key": row["api_key"],
+                    "key_hash": row["key_hash"],
+                    "key_prefix": row["key_prefix"],
                     "user_id": row["user_id"],
                     "username": row["username"],
                     "role": row["role"],

@@ -22,8 +22,12 @@ import re
 
 from rag_pipeline.config import get_settings, get_logger
 from rag_pipeline.core import (
-    Chunk, Query, RetrievedItem, RerankingError, validate_non_empty, tokenize_simple,
+    Chunk, Query, RetrievedItem, RerankingError, stage_error,
+    validate_non_empty,
+    token_jaccard, token_coverage, clone_chunk_with_metadata,
 )
+from rag_pipeline.core.retry import retry_with_backoff, HTTP_RETRYABLE
+from rag_pipeline.core.api_client import close_client
 
 
 class CrossEncoderReranker:
@@ -67,6 +71,15 @@ class CrossEncoderReranker:
             self._use_api = True
             self._model_loaded = True
             self.logger.info("精排模式: API(调用远程重排序服务,不加载模型)")
+
+        # 复用 httpx 客户端(API 模式)
+        self._http_client = None
+        if self._use_api:
+            try:
+                import httpx
+                self._http_client = httpx.Client(timeout=60.0)
+            except ImportError:
+                pass
 
     def _load_model(self) -> None:
         """
@@ -129,12 +142,19 @@ class CrossEncoderReranker:
             "mock" if self._use_mock else ("api" if self._use_api else "cross-encoder"),
         )
 
-        try:
+        with stage_error(RerankingError, f"重排序: {query.text[:50]}",
+                         logger=self.logger):
             # 计算分数
             if self._use_mock:
                 scores = self._mock_score(query, items)
             elif self._use_api:
-                scores = self._api_score(query, items)
+                try:
+                    scores = self._api_score(query, items)
+                except Exception as api_err:
+                    self.logger.warning(
+                        "API 重排序失败,降级为 Mock 模式: %s", api_err,
+                    )
+                    scores = self._mock_score(query, items)
             else:
                 scores = self._cross_encoder_score(query, items)
 
@@ -149,16 +169,18 @@ class CrossEncoderReranker:
             reranked = []
             for rank, (orig_idx, score) in enumerate(indexed[:k], start=1):
                 item = items[orig_idx]
-                # 更新分数与来源
+                # 深拷贝 chunk 并复制 metadata,避免污染原始 Chunk 对象
+                reranked_chunk = clone_chunk_with_metadata(
+                    item.chunk,
+                    _recall_source=item.source,
+                    _recall_score=round(float(item.score), 6),
+                )
                 reranked_item = RetrievedItem(
-                    chunk=item.chunk,
+                    chunk=reranked_chunk,
                     score=round(float(score), 6),
                     source="rerank",
                     rank=rank,
                 )
-                # 保留原始召回来源信息
-                reranked_item.chunk.metadata["_recall_source"] = item.source
-                reranked_item.chunk.metadata["_recall_score"] = item.score
                 reranked.append(reranked_item)
 
             self.logger.info(
@@ -168,33 +190,16 @@ class CrossEncoderReranker:
             )
             return reranked
 
-        except RerankingError:
-            raise
-        except Exception as e:
-            raise RerankingError(
-                f"重排序失败: {query.text[:50]}",
-                cause=e,
-            ) from e
-
     def _api_score(self, query: Query,
                    items: List[RetrievedItem]) -> List[float]:
-        """
-        使用远程 API 对每个候选打分。
-
-        通过 OpenAI 兼容的 /v1/rerank 接口调用重排序服务。
-        支持 Silicon Flow 等兼容服务。
-
-        Args:
-            query: 查询对象
-            items: 候选列表
-
-        Returns:
-            分数列表(与 items 顺序对应)
-        """
+        """使用远程 API 对每个候选打分。"""
         try:
             import httpx
+        except ImportError as e:
+            raise RerankingError("httpx 库未安装", cause=e) from e
 
-            # 构建请求体
+        with stage_error(RerankingError, f"API 重排序: {query.text[:50]}",
+                         logger=self.logger):
             documents = [item.chunk.content for item in items]
             payload = {
                 "model": self.model_name,
@@ -205,20 +210,25 @@ class CrossEncoderReranker:
 
             self.logger.info("API 重排序: %d 个候选, 模型=%s", len(items), self.model_name)
 
-            # 调用 API
-            client = httpx.Client(timeout=60.0)
+            # 使用复用的 client，或在需要时创建
+            client = self._http_client
+            if client is None:
+                client = httpx.Client(timeout=60.0)
+
             url = f"{self.api_base.rstrip('/')}/rerank"
-            response = client.post(
-                url,
-                json=payload,
-                headers={"Authorization": f"Bearer {self.api_key}"},
+
+            # 带重试的 API 调用(仅对网络/超时异常重试)
+            response = retry_with_backoff(
+                lambda: client.post(
+                    url,
+                    json=payload,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                ),
+                retryable_exceptions=HTTP_RETRYABLE,
             )
             response.raise_for_status()
-
             result = response.json()
 
-            # 解析结果
-            # API 返回的 results 按分数降序排列,需要映射回原始顺序
             scores = [0.0] * len(items)
             for item in result.get("results", []):
                 index = item.get("index", -1)
@@ -228,22 +238,6 @@ class CrossEncoderReranker:
 
             self.logger.info("API 重排序完成: %d 个分数", len(scores))
             return scores
-
-        except ImportError as e:
-            raise RerankingError(
-                "httpx 库未安装,无法使用 api 模式",
-                context={"install": "pip install httpx"},
-                cause=e,
-            ) from e
-        except RerankingError:
-            raise
-        except Exception as e:
-            import traceback
-            self.logger.error("API 重排序失败: %s\n%s", query.text[:50], traceback.format_exc())
-            raise RerankingError(
-                f"API 重排序失败: {query.text[:50]}",
-                cause=e,
-            ) from e
 
     def _cross_encoder_score(self, query: Query,
                               items: List[RetrievedItem]) -> List[float]:
@@ -283,7 +277,6 @@ class CrossEncoderReranker:
             分数列表
         """
         query_text = query.effective_text
-        query_tokens = set(tokenize_simple(query_text))
         # 字符级 bigram(对中文效果好)
         query_chars = set(self._char_ngrams(query_text, n=2))
 
@@ -291,17 +284,11 @@ class CrossEncoderReranker:
 
         for item in items:
             chunk_text = item.chunk.content
-            chunk_tokens = set(tokenize_simple(chunk_text))
             chunk_chars = set(self._char_ngrams(chunk_text, n=2))
 
-            # 维度 1: token 级覆盖率和 Jaccard
-            if query_tokens and chunk_tokens:
-                overlap_t = query_tokens & chunk_tokens
-                coverage = len(overlap_t) / len(query_tokens)
-                jaccard = len(overlap_t) / len(query_tokens | chunk_tokens)
-            else:
-                coverage = 0.0
-                jaccard = 0.0
+            # 维度 1: token 级覆盖率和 Jaccard(复用共享工具)
+            coverage = token_coverage(query_text, chunk_text)
+            jaccard = token_jaccard(query_text, chunk_text)
 
             # 维度 2: 字符级 bigram 重叠(对中文关键)
             if query_chars and chunk_chars:
@@ -342,7 +329,9 @@ class CrossEncoderReranker:
         """
         将分数归一化到 [0, 1] 区间。
 
-        使用 Min-Max 归一化;若所有分数相同则统一为 0.5。
+        - API 模式: 直接使用原始 relevance_score(已在 [0,1] 范围),
+          跳过 Min-Max 归一化以避免分数压缩导致过度过滤。
+        - Cross-Encoder / Mock 模式: 使用 Min-Max 归一化。
 
         Args:
             scores: 原始分数
@@ -353,6 +342,12 @@ class CrossEncoderReranker:
         if not scores:
             return []
 
+        # API 模式: 直接裁剪到 [0, 1],不做 Min-Max 归一化
+        # 原因: API 返回的 relevance_score 本身就是归一化的概率值,
+        # Min-Max 会把最低分压到 0,导致噪声过滤过度移除相关候选。
+        if self._use_api:
+            return [max(0.0, min(1.0, float(s))) for s in scores]
+
         min_score = min(scores)
         max_score = max(scores)
 
@@ -360,11 +355,16 @@ class CrossEncoderReranker:
         if max_score == min_score:
             return [0.5] * len(scores)
 
-        # Min-Max 归一化
+        # Min-Max 归一化(Cross-Encoder / Mock 模式)
         return [
             (s - min_score) / (max_score - min_score)
             for s in scores
         ]
+
+    def close(self) -> None:
+        """释放资源。"""
+        close_client(self._http_client)
+        self._http_client = None
 
     @property
     def is_mock_mode(self) -> bool:

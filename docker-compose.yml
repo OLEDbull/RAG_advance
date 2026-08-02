@@ -11,6 +11,7 @@
 # 配置说明:
 #   - 敏感信息(API Key)通过 .env 文件或环境变量注入,切勿硬编码
 #   - configs/data/output 通过卷挂载实现配置外置与数据持久化
+#   - 生产环境必须设置 RAG_AUTH_ENABLED=true 并配置 JWT 密钥
 # ------------------------------------------------------------
 
 services:
@@ -32,21 +33,34 @@ services:
       - ./output:/app/output
 
     environment:
-      # 认证开关: false 关闭认证(开发/内部部署), 生产环境设为 true
-      RAG_AUTH_ENABLED: "false"
+      # 认证开关: 生产环境必须设为 true
+      RAG_AUTH_ENABLED: "true"
       # LLM 模式: api(调用远程大模型) / mock(本地模拟,无需 API Key)
       RAG_LLM_MODE: "api"
       # LLM API Key 占位符: 实际值通过 .env 文件或宿主环境变量覆盖
-      # .env 中定义 RAG_LLM_API_KEY 后此处可省略
       RAG_LLM_API_KEY: "${RAG_LLM_API_KEY:-your-api-key-here}"
       # Embedding 模式: api(远程) / local(本地模型) / mock(模拟)
       RAG_EMBEDDING_MODE: "api"
+      # JWT 签名密钥: 生产环境必须设置强随机串
+      RAG_JWT_SECRET: "${RAG_JWT_SECRET:-}"
+      # 管理员密码: 令牌签发端点需要
+      RAG_ADMIN_PASSWORD: "${RAG_ADMIN_PASSWORD:-}"
 
     # 从 .env 文件加载敏感环境变量(优先级低于上方 environment)
     env_file:
       - .env
 
     restart: unless-stopped
+
+    # 安全加固: 限制容器权限
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
 
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
@@ -60,5 +74,6 @@ services:
       resources:
         limits:
           memory: 4G
+          cpus: "2.0"
         reservations:
           memory: 1G

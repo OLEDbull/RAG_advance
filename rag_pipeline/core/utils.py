@@ -11,10 +11,14 @@
 """
 
 import hashlib
+import importlib
+import re
 import time
 import uuid
 from functools import wraps
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+import numpy as np
 
 from .exceptions import ValidationError
 
@@ -60,6 +64,8 @@ def compute_hash(text: str, algorithm: str = "md5") -> str:
             context={"supported": list(supported)},
         )
     hasher = hashlib.new(algorithm)
+    if text is None:
+        text = ""
     hasher.update(text.encode("utf-8"))
     return hasher.hexdigest()
 
@@ -79,6 +85,8 @@ def timed(func: Callable) -> Callable:
     """
     @wraps(func)
     def wrapper(*args, **kwargs):
+        from rag_pipeline.config import get_logger
+        _logger = get_logger(__name__)
         start = time.perf_counter()
         result = None
         try:
@@ -92,7 +100,7 @@ def timed(func: Callable) -> Callable:
                     setattr(result, "_elapsed", round(elapsed, 4))
                 except (AttributeError, TypeError):
                     pass
-            print(f"[计时] {func.__name__} 耗时 {elapsed:.4f}s")
+            _logger.debug("[计时] %s 耗时 %.4fs", func.__name__, elapsed)
     return wrapper
 
 
@@ -109,7 +117,7 @@ def safe_int_convert(value: Any, default: int = 0) -> int:
     """
     try:
         return int(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -128,10 +136,14 @@ def truncate_text(text: str, max_length: int = 200,
     """
     if not isinstance(text, str):
         return ""
+    if max_length <= 0:
+        return ""
     if len(text) <= max_length:
         return text
     # 预留后缀长度
     cut = max(max_length - len(suffix), 0)
+    if cut <= 0:
+        return text[:max_length]
     return text[:cut] + suffix
 
 
@@ -173,7 +185,7 @@ def validate_non_empty(value: Any, name: str = "value") -> Any:
         raise ValidationError(f"{name} 不能为 None")
     if isinstance(value, str) and value.strip() == "":
         raise ValidationError(f"{name} 不能为空字符串")
-    if isinstance(value, (list, dict, set)) and len(value) == 0:
+    if isinstance(value, (list, dict, set, tuple, frozenset)) and len(value) == 0:
         raise ValidationError(f"{name} 不能为空集合")
     return value
 
@@ -195,16 +207,13 @@ def count_tokens_approx(text: str) -> int:
         return 0
     # 中文字符数(含全角标点)
     chinese_chars = sum(1 for ch in text if '\u4e00' <= ch <= '\u9fff')
-    # 非中文部分按空格分词
-    non_chinese = text
-    for ch in text:
-        if '\u4e00' <= ch <= '\u9fff':
-            non_chinese = non_chinese.replace(ch, " ")
+    # 非中文部分按空格分词(一次性正则替换,含 CJK 标点)
+    non_chinese = re.sub(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]', ' ', text)
     english_words = len(non_chinese.split())
     return chinese_chars + english_words
 
 
-def tokenize_simple(text: str) -> list:
+def tokenize_simple(text: str) -> List[str]:
     """
     简易中英文分词(Mock 模式通用分词器)。
 
@@ -223,7 +232,6 @@ def tokenize_simple(text: str) -> list:
     """
     if not text:
         return []
-    import re
     tokens = []
     # 英文单词(长度≥2)
     en_words = re.findall(r"[a-zA-Z]{2,}", text)
@@ -237,6 +245,290 @@ def tokenize_simple(text: str) -> list:
             for i in range(len(seg) - 1):
                 tokens.append(seg[i:i + 2])
     return tokens
+
+
+def l2_normalize(vectors: np.ndarray) -> np.ndarray:
+    """
+    对向量矩阵进行 L2 归一化(按行)。
+
+    对每行向量除以其 L2 范数,使每行成为单位向量。
+    零向量(范数为 0)保持为零向量,避免除零错误。
+
+    此函数统一了 ApiEmbedder / MockEmbedder 中重复的归一化逻辑。
+
+    Args:
+        vectors: (N, dim) 的向量矩阵
+
+    Returns:
+        L2 归一化后的向量矩阵(与输入形状一致)
+
+    Examples:
+        >>> import numpy as np
+        >>> v = np.array([[3.0, 4.0]], dtype=np.float32)
+        >>> l2_normalize(v)
+        array([[0.6, 0.8]], dtype=float32)
+    """
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    norms = np.where(norms == 0, 1, norms)  # 避免除零
+    return vectors / norms
+
+
+def safe_call(obj: Any, method_name: str, *args,
+              default: Any = None,
+              logger: Any = None,
+              warn_msg: str = "",
+              **kwargs) -> Any:
+    """
+    安全调用对象方法,失败时返回默认值(优雅降级)。
+
+    消除全代码库中重复的"检查对象存在 → try/except → 返回默认值"模式:
+        if not self._metrics:
+            return
+        try:
+            fn = getattr(self._metrics, method, None)
+            if fn:
+                fn(name, *args, **kwargs)
+        except Exception:
+            pass
+
+    用法:
+        # 无返回值(如指标记录)
+        safe_call(self._metrics, "inc_counter", "rag_queries_total",
+                  labels={"cache": "hit"})
+
+        # 有返回值(如缓存读取)
+        result = safe_call(self._cache_manager, "get_response_cache",
+                           question, default=None)
+
+    Args:
+        obj: 目标对象(为 None 时直接返回 default)
+        method_name: 方法名
+        *args: 位置参数
+        default: 失败时返回的默认值
+        logger: 可选日志器,提供时在失败时记录 warning
+        warn_msg: 自定义警告前缀(为空时自动生成)
+        **kwargs: 关键字参数
+
+    Returns:
+        方法返回值,或失败时的 default
+    """
+    if obj is None:
+        return default
+    try:
+        fn = getattr(obj, method_name, None)
+        if fn is None:
+            return default
+        return fn(*args, **kwargs)
+    except Exception as e:
+        if logger is not None:
+            prefix = warn_msg or f"safe_call({method_name})"
+            logger.warning("%s 失败: %s", prefix, e)
+        return default
+
+
+def safe_float(value: Any, default: float = 0.0) -> float:
+    """
+    安全转换为浮点数,失败时返回默认值。
+
+    处理 None、NaN、非数值字符串等异常输入,统一返回安全默认值。
+    与 ``safe_int_convert`` 配合提供完整的数值安全转换工具链。
+
+    Args:
+        value: 待转换的值
+        default: 转换失败时的默认值
+
+    Returns:
+        转换后的浮点数
+    """
+    if value is None:
+        return default
+    try:
+        result = float(value)
+        if np.isnan(result) or np.isinf(result):
+            return default
+        return result
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def token_jaccard(text1: str, text2: str) -> float:
+    """
+    计算两段文本的 token 级 Jaccard 相似度。
+
+    统一了 noise_filter / cross_encoder_reranker / generator / ragas_evaluator
+    中重复的 ``set(tokenize_simple(t1)) & set(tokenize_simple(t2))`` 逻辑。
+
+    Args:
+        text1: 第一段文本
+        text2: 第二段文本
+
+    Returns:
+        Jaccard 相似度 [0, 1],空集时返回 0
+    """
+    set1: Set[str] = set(tokenize_simple(text1))
+    set2: Set[str] = set(tokenize_simple(text2))
+    if not set1 and not set2:
+        return 0.0
+    intersection = len(set1 & set2)
+    union = len(set1 | set2)
+    return intersection / union if union > 0 else 0.0
+
+
+def token_coverage(query_text: str, content_text: str) -> float:
+    """
+    计算查询文本对内容文本的 token 覆盖率。
+
+    即查询 token 集合中有多大比例出现在内容中,用于快速评估相关性。
+    统一了 noise_filter / cross_encoder_reranker / confidence_judge /
+    ragas_evaluator 中重复的覆盖率计算逻辑。
+
+    Args:
+        query_text: 查询文本
+        content_text: 内容文本
+
+    Returns:
+        覆盖率 [0, 1],查询为空时返回 0
+    """
+    query_tokens: Set[str] = set(tokenize_simple(query_text))
+    if not query_tokens:
+        return 0.0
+    content_tokens: Set[str] = set(tokenize_simple(content_text))
+    return len(query_tokens & content_tokens) / len(query_tokens)
+
+
+def merge_tokens(texts: List[str]) -> Set[str]:
+    """
+    合并多段文本的 token 集合。
+
+    统一了 confidence_judge / ragas_evaluator 中重复的
+    ``all_tokens = set(); for t in texts: all_tokens.update(tokenize_simple(t))`` 逻辑。
+
+    Args:
+        texts: 文本列表
+
+    Returns:
+        合并后的 token 集合
+    """
+    result: Set[str] = set()
+    for text in texts:
+        result.update(tokenize_simple(text))
+    return result
+
+
+def count_chinese_chars(text: str) -> int:
+    """
+    统计文本中的中文字符数量。
+
+    统一了 count_tokens_approx / metadata_enhancer 中重复的
+    ``sum(1 for ch in text if '\\u4e00' <= ch <= '\\u9fff')`` 逻辑。
+
+    Args:
+        text: 原始文本
+
+    Returns:
+        中文字符数
+    """
+    if not text:
+        return 0
+    return sum(1 for ch in text if '\u4e00' <= ch <= '\u9fff')
+
+
+def optional_import(module_name: str,
+                    install_hint: str = "",
+                    description: str = "",
+                    error_cls: Optional[type] = None) -> Any:
+    """
+    安全导入可选依赖模块,失败时抛出带安装提示的异常或返回 None。
+
+    统一了 document_parser / embedder / bm25_retriever / llm_generator /
+    cross_encoder_reranker 中重复的 ``try: import xxx; except ImportError: raise XxxError`` 模式。
+
+    Args:
+        module_name: 模块名(如 "pdfplumber"、"jieba")
+        install_hint: 安装提示(如 "pip install pdfplumber")
+        description: 用途描述(如 "PDF 文件解析"),用于错误消息
+        error_cls: 异常类(为 None 时返回 None 而非抛异常)
+
+    Returns:
+        导入的模块对象
+
+    Raises:
+        error_cls: 当模块不可用且 error_cls 不为 None 时
+    """
+    try:
+        return importlib.import_module(module_name)
+    except ImportError as e:
+        if error_cls is not None:
+            hint = install_hint or f"pip install {module_name}"
+            desc = description or module_name
+            raise error_cls(
+                f"{module_name} 库未安装,无法{desc}",
+                context={"install": hint},
+                cause=e,
+            ) from e
+        return None
+
+
+def format_exception(e: Exception) -> str:
+    """
+    将异常格式化为 "异常类型名: 消息" 的简洁字符串。
+
+    统一了 health / tracing 中重复的 ``f"{type(e).__name__}: {e}"`` 模式。
+
+    Args:
+        e: 异常对象
+
+    Returns:
+        格式化后的异常描述字符串
+    """
+    return f"{type(e).__name__}: {e}"
+
+
+def get_settings_attr(attr: str, default: Any = None) -> Any:
+    """
+    安全读取 Settings 属性,失败时返回默认值。
+
+    统一了 cache / database / vector_store 中重复的
+    ``try: from config import get_settings; return get_settings().xxx; except: return default`` 模式。
+
+    Args:
+        attr: Settings 属性名
+        default: 读取失败时的默认值
+
+    Returns:
+        属性值或默认值
+    """
+    try:
+        from rag_pipeline.config import get_settings
+        value = getattr(get_settings(), attr, None)
+        return value if value is not None else default
+    except Exception:
+        return default
+
+
+def safe_unlink(path: Any) -> bool:
+    """
+    安全删除文件,失败时返回 False 而非抛异常。
+
+    统一了 vector_store 中重复的 ``try: path.unlink(); except: pass`` 模式。
+    支持 pathlib.Path 和字符串路径。
+
+    Args:
+        path: 文件路径(pathlib.Path 或 str)
+
+    Returns:
+        True 表示删除成功,False 表示失败或文件不存在
+    """
+    try:
+        if isinstance(path, str):
+            from pathlib import Path
+            path = Path(path)
+        if hasattr(path, "unlink"):
+            path.unlink(missing_ok=True)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 if __name__ == "__main__":

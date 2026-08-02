@@ -60,7 +60,7 @@ generation:
   llm_api_base: ""                   # API 地址(api 模式时填写,如 https://api.siliconflow.cn/v1)
   llm_model: ""                      # 模型名称(api 模式时填写,如 Qwen/Qwen2.5-7B-Instruct)
   llm_max_tokens: 2048               # 最大生成 token 数
-  llm_temperature: 0.3               # 生成温度(低温度保证事实性)
+  llm_temperature: 0.5               # 生成温度(平衡事实性与分析创造性)
   confidence_threshold: 0.5          # 置信度阈值(低于则标记低置信)
   max_context_chunks: 8              # 传入 LLM 的最大切片数
   # llm_api_key 不在此配置,通过 .env 或环境变量 RAG_LLM_API_KEY 注入
@@ -102,3 +102,5 @@ cache:
   cache_ttl_response: 3600            # L1 语义响应缓存 TTL(1 小时)
   cache_ttl_embedding: 86400          # L2 Embedding 缓存 TTL(24 小时)
   cache_ttl_retrieval: 1800           # L3 检索结果缓存 TTL(30 分钟)
+  cache_max_entries: 5000             # 每层最大缓存条目数
+  cache_max_bytes: 268435456          # 每层最大内存占用(256MB)

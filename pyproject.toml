@@ -22,7 +22,12 @@ classifiers = [
 # 详见 requirements.txt
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4.0", "pytest-cov>=4.1.0"]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+    "pytest-timeout>=2.2.0",
+    "httpx>=0.25.0",
+]
 api = ["openai>=1.0.0", "tiktoken>=0.4.0"]
 eval = ["ragas>=0.1.0", "datasets>=2.14.0"]
 
@@ -34,11 +39,33 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short"
+addopts = "-v --tb=short --timeout=300"
+markers = [
+    "slow: 需要加载模型的慢测试",
+    "integration: 端到端集成测试",
+    "auth: 认证授权模块测试",
+    "web: Web API 端点测试",
+]
 
-[tool.pytest.ini_options.markers]
-slow = "需要加载模型的慢测试"
-integration = "端到端集成测试"
+[tool.coverage.run]
+source = ["rag_pipeline", "web"]
+omit = [
+    "*/__pycache__/*",
+    "*/tests/*",
+    "*/.venv/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+precision = 2
+fail_under = 60
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "pass",
+]
 
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]

@@ -21,7 +21,9 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
-__all__ = ["HealthChecker"]
+from rag_pipeline.core import format_exception
+
+__all__ = ["HealthChecker", "HealthStatus"]
 
 
 # ==================== 检查状态常量 ====================
@@ -36,6 +38,36 @@ _UNHEALTHY = "unhealthy"
 
 # 检查项超时时间(秒)
 _DEFAULT_TIMEOUT = 5.0
+
+# 数据库连接检查超时(秒)
+_DB_CHECK_TIMEOUT = 2
+
+# FAISS 索引探测维度
+_FAISS_PROBE_DIM = 8
+
+
+class HealthStatus:
+    """
+    健康状态(用于检查方法返回结构化状态)。
+
+    Attributes:
+        name: 检查项名称
+        status: 状态(healthy/degraded/unhealthy)
+        message: 附加消息
+    """
+
+    def __init__(self, name: str, status: str, message: str = "") -> None:
+        self.name = name
+        self.status = status
+        self.message = message
+
+    def __bool__(self) -> bool:
+        """状态为 healthy 时返回 True,兼容 _run_single_check 的 bool() 调用。"""
+        return self.status == _HEALTHY
+
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为字典。"""
+        return {"name": self.name, "status": self.status, "message": self.message}
 
 
 class HealthChecker:
@@ -172,15 +204,27 @@ class HealthChecker:
         result: Dict[str, Any] = {}
 
         # 使用线程执行检查,实现超时保护
-        check_result: Dict[str, Any] = {"done": False, "ok": False, "error": None}
+        check_result: Dict[str, Any] = {
+            "done": False,
+            "ok": False,
+            "error": None,
+            "message": None,
+            "health_status": None,
+        }
 
         def _execute() -> None:
             try:
-                ok = bool(check_func())
-                check_result["ok"] = ok
+                ret = check_func()
+                if isinstance(ret, HealthStatus):
+                    # HealthStatus 携带结构化状态与消息,需完整保留
+                    check_result["ok"] = bool(ret)
+                    check_result["message"] = ret.message
+                    check_result["health_status"] = ret.status
+                else:
+                    check_result["ok"] = bool(ret)
                 check_result["done"] = True
             except Exception as e:
-                check_result["error"] = f"{type(e).__name__}: {e}"
+                check_result["error"] = format_exception(e)
                 check_result["done"] = True
 
         thread = threading.Thread(target=_execute, daemon=True)
@@ -198,10 +242,17 @@ class HealthChecker:
             result["status"] = _STATUS_UP
             result["latency_ms"] = latency_ms
         else:
-            result["status"] = _STATUS_DOWN
+            # HealthStatus 返回 degraded 时,单项状态也标记为 degraded
+            if check_result.get("health_status") == _DEGRADED:
+                result["status"] = _STATUS_DEGRADED
+            else:
+                result["status"] = _STATUS_DOWN
             result["latency_ms"] = latency_ms
-            if check_result["error"]:
+            if check_result.get("error"):
                 result["error"] = check_result["error"]
+            elif check_result.get("message"):
+                # 保留 HealthStatus 携带的具体消息
+                result["error"] = check_result["message"]
             else:
                 result["error"] = "检查返回不健康状态"
 
@@ -223,41 +274,51 @@ class HealthChecker:
 
         statuses = [c.get("status") for c in checks.values()]
         up_count = sum(1 for s in statuses if s == _STATUS_UP)
+        down_count = sum(1 for s in statuses if s == _STATUS_DOWN)
         total = len(statuses)
 
         if up_count == total:
             return _HEALTHY
-        elif up_count == 0:
+        elif down_count == total:
+            # 全部 down 才为 unhealthy;degraded 不计入 unhealthy
             return _UNHEALTHY
         else:
             return _DEGRADED
 
     # ==================== 内置检查方法 ====================
 
-    def check_database(self) -> bool:
+    def check_database(self) -> HealthStatus:
         """
         检查数据库连接。
 
-        默认实现为保守检查:尝试导入常用数据库驱动并验证基本可用性。
-        无实际连接时返回 False(不抛异常)。
-
-        子类可覆盖此方法以接入真实的数据库连接检查。
+        检查实际业务数据库路径而非内存数据库,返回结构化健康状态。
 
         Returns:
-            True 表示数据库可用
+            HealthStatus 对象(healthy/degraded/unhealthy)
         """
         try:
-            # 尝试检测是否有配置数据库连接
-            # 这里使用保守策略:若无法确认则视为不可用
-            # 业务代码可覆盖此方法接入实际数据库
+            # 检查实际业务数据库而非内存数据库
+            from rag_pipeline.config import get_settings
+            settings = get_settings()
+            db_path = settings.db_path
+            if not db_path or db_path == ":memory:":
+                return HealthStatus(
+                    name="database",
+                    status="degraded",
+                    message="数据库路径未配置或为内存模式",
+                )
             import sqlite3
-            # 尝试内存数据库作为基本可用性验证
-            conn = sqlite3.connect(":memory:", timeout=1)
-            conn.execute("SELECT 1")
-            conn.close()
-            return True
-        except Exception:
-            return False
+            conn = sqlite3.connect(db_path, timeout=_DB_CHECK_TIMEOUT)
+            try:
+                conn.execute("SELECT 1")
+            finally:
+                conn.close()
+            return HealthStatus(name="database", status="healthy")
+        except Exception as e:
+            return HealthStatus(
+                name="database", status="unhealthy",
+                message=f"数据库连接失败: {type(e).__name__}",
+            )
 
     def check_faiss_index(self) -> bool:
         """
@@ -271,9 +332,9 @@ class HealthChecker:
         try:
             import faiss
             # 创建一个最小的索引验证基本功能
-            index = faiss.IndexFlatL2(8)
+            index = faiss.IndexFlatL2(_FAISS_PROBE_DIM)
             import numpy as np
-            vec = np.zeros((1, 8), dtype="float32")
+            vec = np.zeros((1, _FAISS_PROBE_DIM), dtype="float32")
             index.add(vec)
             return index.ntotal > 0
         except ImportError:
@@ -281,6 +342,28 @@ class HealthChecker:
             return False
         except Exception:
             return False
+
+    def _load_service_settings(
+        self,
+        mode_attr: str,
+    ) -> Optional[Tuple[Any, str]]:
+        """
+        加载服务配置并返回 (settings, mode),失败返回 None。
+
+        统一 check_llm / check_embedding 中重复的配置加载与异常兜底逻辑。
+
+        Args:
+            mode_attr: 模式属性名(如 "llm_mode"、"embedding_mode")
+
+        Returns:
+            (settings, mode) 元组;配置加载失败时返回 None
+        """
+        try:
+            from rag_pipeline.config.settings import get_settings
+            settings = get_settings()
+            return settings, getattr(settings, mode_attr)
+        except Exception:
+            return None
 
     def check_llm(self) -> bool:
         """
@@ -292,18 +375,17 @@ class HealthChecker:
         Returns:
             True 表示 LLM API 可能可用
         """
-        try:
-            from rag_pipeline.config.settings import get_settings
-            settings = get_settings()
-            # mock 模式视为可用;api 模式需有 api_base
-            if settings.llm_mode == "mock":
-                return True
-            if settings.llm_mode == "api":
-                return bool(settings.llm_api_base and settings.llm_api_key)
-            return False
-        except Exception:
+        loaded = self._load_service_settings("llm_mode")
+        if loaded is None:
             # 配置加载失败,视为不可用
             return False
+        settings, mode = loaded
+        # mock 模式视为可用;api 模式需有 api_base
+        if mode == "mock":
+            return True
+        if mode == "api":
+            return bool(settings.llm_api_base and settings.llm_api_key)
+        return False
 
     def check_embedding(self) -> bool:
         """
@@ -314,21 +396,44 @@ class HealthChecker:
         Returns:
             True 表示 Embedding 服务可能可用
         """
-        try:
-            from rag_pipeline.config.settings import get_settings
-            settings = get_settings()
-            if settings.embedding_mode == "mock":
-                return True
-            if settings.embedding_mode == "local":
-                # 本地模式:尝试验证模型可导入
-                return True
-            if settings.embedding_mode == "api":
-                return bool(settings.embedding_api_base)
+        loaded = self._load_service_settings("embedding_mode")
+        if loaded is None:
             return False
-        except Exception:
-            return False
+        settings, mode = loaded
+        if mode == "mock":
+            return True
+        if mode == "local":
+            # 本地模式:尝试验证模型可导入
+            return True
+        if mode == "api":
+            return bool(settings.embedding_api_base)
+        return False
 
     # ==================== 便捷方法 ====================
+
+    def _run_named_check(
+        self,
+        name: str,
+        default_func: Callable[[], bool],
+        default_desc: str,
+    ) -> Dict[str, Any]:
+        """
+        按名称执行单项健康检查(通用逻辑)。
+
+        统一 check_database_health / check_llm_health 中重复的
+        "查注册表 + 执行单项检查" 流程。
+
+        Args:
+            name: 检查项名称
+            default_func: 未注册时的默认检查函数
+            default_desc: 默认描述
+
+        Returns:
+            单项检查结果字典
+        """
+        with self._lock:
+            check_func, _ = self._checks.get(name, (default_func, default_desc))
+        return self._run_single_check(name, check_func)
 
     def check_database_health(self) -> Dict[str, Any]:
         """
@@ -337,11 +442,7 @@ class HealthChecker:
         Returns:
             单项检查结果字典
         """
-        with self._lock:
-            check_func, _ = self._checks.get(
-                "database", (self.check_database, "数据库检查")
-            )
-        return self._run_single_check("database", check_func)
+        return self._run_named_check("database", self.check_database, "数据库检查")
 
     def check_llm_health(self) -> Dict[str, Any]:
         """
@@ -350,11 +451,7 @@ class HealthChecker:
         Returns:
             单项检查结果字典
         """
-        with self._lock:
-            check_func, _ = self._checks.get(
-                "llm_api", (self.check_llm, "LLM 检查")
-            )
-        return self._run_single_check("llm_api", check_func)
+        return self._run_named_check("llm_api", self.check_llm, "LLM 检查")
 
 
 # ==================== 全局健康检查器实例 ====================

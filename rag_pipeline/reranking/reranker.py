@@ -14,7 +14,7 @@
 from typing import List, Optional
 
 from rag_pipeline.config import get_settings, get_logger
-from rag_pipeline.core import Query, RetrievedItem, RerankingError, timed
+from rag_pipeline.core import Query, RetrievedItem, RerankingError, timed, stage_error
 from .cross_encoder_reranker import CrossEncoderReranker
 from .noise_filter import NoiseFilter
 
@@ -40,11 +40,15 @@ class Reranker:
         settings = get_settings()
         self.logger = get_logger(self.__class__.__name__)
 
+        # top_k 为 None 时使用配置默认值;top_k=0 应被视为有效值而非"未指定"
+        effective_top_k = top_k if top_k is not None else settings.rerank_top_k
+
         # 初始化子模块
-        self.cross_encoder = CrossEncoderReranker(top_k=top_k or settings.rerank_top_k)
+        self.cross_encoder = CrossEncoderReranker(top_k=effective_top_k)
         self.noise_filter = NoiseFilter(
-            score_threshold=noise_threshold or settings.noise_threshold,
-            max_results=top_k or settings.rerank_top_k,
+            score_threshold=noise_threshold if noise_threshold is not None else settings.noise_threshold,
+            max_results=effective_top_k,
+            min_results=1,  # 宁缺毋滥:最多保留1个兜底结果,不强制凑数
         )
 
     @timed
@@ -67,9 +71,14 @@ class Reranker:
             self.logger.warning("精排输入为空,直接返回空列表")
             return []
 
+        if not query or not query.text:
+            raise RerankingError("查询对象或查询文本不能为空")
+
         self.logger.info("精排启动: %d 个候选", len(items))
 
-        try:
+        query_text = query.text[:50] if query and query.text else "未知查询"
+        with stage_error(RerankingError, f"精排: {query_text}",
+                         logger=self.logger):
             # Step 1: 交叉注意力重排序
             self.logger.info("[1/2] 交叉注意力重排序...")
             reranked = self.cross_encoder.rerank(query, items)
@@ -80,23 +89,15 @@ class Reranker:
             filtered = self.noise_filter.filter(query, reranked)
             self.logger.info("[2/2] 过滤完成: %d 个", len(filtered))
 
-            # 统计信息
-            stats = self.noise_filter.get_filter_stats(items, filtered)
+            # 统计信息(以重排序结果为过滤前基准,确保移除数与分数范围正确)
+            stats = self.noise_filter.get_filter_stats(reranked, filtered)
             self.logger.info(
                 "精排完成: 输入 %d → 重排 %d → 过滤 %d (移除 %d, 模式=%s)",
-                stats["input_count"], len(reranked), stats["output_count"],
+                len(items), len(reranked), stats["output_count"],
                 stats["removed"],
                 "mock" if self.cross_encoder.is_mock_mode else "cross-encoder",
             )
             return filtered
-
-        except RerankingError:
-            raise
-        except Exception as e:
-            raise RerankingError(
-                f"精排失败: {query.text[:50]}",
-                cause=e,
-            ) from e
 
     def rerank_only(self, query: Query,
                     items: List[RetrievedItem]) -> List[RetrievedItem]:

@@ -23,9 +23,23 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 __all__ = ["Tracer", "Span", "trace_context"]
+
+
+def silent(default=None):
+    """静默降级装饰器:捕获所有异常,返回默认值。"""
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception:
+                return default
+        return wrapper
+    return decorator
 
 
 # ==================== 数据模型 ====================
@@ -86,20 +100,22 @@ class Span:
 # ==================== Span 栈(基于 contextvars) ====================
 
 # 当前线程/协程的活动 span 栈
-_span_stack: contextvars.ContextVar[List[str]] = contextvars.ContextVar(
-    "rag_trace_span_stack", default=[]
+# 不使用可变默认值([]),避免跨上下文共享同一个 list 对象
+_span_stack: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
+    "rag_trace_span_stack", default=None
 )
 
 # 所有活动 span 的注册表(span_id -> Span),用于跨方法查找
 # 注意:此注册表仅在当前上下文中有效
-_active_spans: contextvars.ContextVar[Dict[str, Span]] = contextvars.ContextVar(
-    "rag_trace_active_spans", default={}
+# 不使用可变默认值({}),避免跨上下文共享同一个 dict 对象
+_active_spans: contextvars.ContextVar[Optional[Dict[str, Span]]] = contextvars.ContextVar(
+    "rag_trace_active_spans", default=None
 )
 
 
 def _push_span(span_id: str) -> contextvars.Token:
     """将 span 压入当前上下文的栈,返回 token 用于恢复。"""
-    stack = list(_span_stack.get())
+    stack = list(_span_stack.get() or [])
     stack.append(span_id)
     token = _span_stack.set(stack)
     return token
@@ -112,7 +128,12 @@ def _pop_span(token: contextvars.Token) -> None:
 
 def _current_stack() -> List[str]:
     """获取当前 span 栈的副本。"""
-    return list(_span_stack.get())
+    return list(_span_stack.get() or [])
+
+
+def _get_active_spans() -> Dict[str, Span]:
+    """获取当前上下文活动 span 注册表的副本。"""
+    return dict(_active_spans.get() or {})
 
 
 # ==================== 追踪器 ====================
@@ -159,6 +180,7 @@ class Tracer:
 
     # ==================== Span 生命周期 ====================
 
+    @silent(default="")
     def start_span(
         self,
         name: str,
@@ -176,35 +198,33 @@ class Tracer:
         Returns:
             span_id: 用于后续操作(如 end_span、set_attribute)
         """
-        try:
-            with self._counter_lock:
-                self._span_counter += 1
-                span_id = f"span-{self._span_counter}"
+        with self._counter_lock:
+            self._span_counter += 1
+            span_id = f"span-{self._span_counter}"
 
-            # 获取父 span ID(当前栈顶)
-            stack = _current_stack()
-            parent_id = stack[-1] if stack else None
+        # 获取父 span ID(当前栈顶)
+        stack = _current_stack()
+        parent_id = stack[-1] if stack else None
 
-            span = Span(
-                name=name,
-                span_id=span_id,
-                parent_id=parent_id,
-                start_time=time.perf_counter(),
-                attributes=dict(attributes) if attributes else {},
-            )
+        span = Span(
+            name=name,
+            span_id=span_id,
+            parent_id=parent_id,
+            start_time=time.perf_counter(),
+            attributes=dict(attributes) if attributes else {},
+        )
 
-            # 将 span 存入当前上下文的活动注册表
-            active = dict(_active_spans.get())
-            active[span_id] = span
-            _active_spans.set(active)
+        # 将 span 存入当前上下文的活动注册表
+        active = _get_active_spans()
+        active[span_id] = span
+        _active_spans.set(active)
 
-            # 压入栈
-            _push_span(span_id)
+        # 压入栈
+        _push_span(span_id)
 
-            return span_id
-        except Exception:
-            return ""
+        return span_id
 
+    @silent(default=None)
     def end_span(
         self,
         name: str,
@@ -221,49 +241,45 @@ class Tracer:
             status: 结束状态(ok/error)
             error: 异常信息(可选)
         """
-        try:
-            active = dict(_active_spans.get())
-            stack = _current_stack()
+        active = _get_active_spans()
+        stack = _current_stack()
 
-            # 查找匹配的 span: 优先匹配 span_id,其次匹配名称(取栈顶最近的)
-            target_id: Optional[str] = None
-            if name in active:
-                target_id = name
-            else:
-                # 从栈顶向下查找名称匹配的 span
-                for sid in reversed(stack):
-                    span = active.get(sid)
-                    if span and span.name == name:
-                        target_id = sid
-                        break
+        # 查找匹配的 span: 优先匹配 span_id,其次匹配名称(取栈顶最近的)
+        target_id: Optional[str] = None
+        if name in active:
+            target_id = name
+        else:
+            # 从栈顶向下查找名称匹配的 span
+            for sid in reversed(stack):
+                span = active.get(sid)
+                if span and span.name == name:
+                    target_id = sid
+                    break
 
-            if target_id is None:
-                return
+        if target_id is None:
+            return
 
-            span = active.get(target_id)
-            if span is None:
-                return
+        span = active.get(target_id)
+        if span is None:
+            return
 
-            span.finish()
-            if status:
-                span.status = status
-            if error:
-                span.error = error
+        span.finish()
+        if status:
+            span.status = status
+        if error:
+            span.error = error
 
-            # 从活动注册表中移除
-            del active[target_id]
-            _active_spans.set(active)
+        # 从活动注册表中移除
+        del active[target_id]
+        _active_spans.set(active)
 
-            # 从栈中移除(及其上方的所有 span,保证栈一致性)
-            new_stack = [sid for sid in stack if sid != target_id]
-            _span_stack.set(new_stack)
+        # 从栈中移除(及其上方的所有 span,保证栈一致性)
+        new_stack = [sid for sid in stack if sid != target_id]
+        _span_stack.set(new_stack)
 
-            # 存入已完成的 traces
-            with self._lock:
-                self._traces.append(span)
-        except Exception:
-            # 静默降级
-            pass
+        # 存入已完成的 traces
+        with self._lock:
+            self._traces.append(span)
 
     @contextmanager
     def trace_context(
@@ -292,22 +308,27 @@ class Tracer:
                 span.set_attribute("result_count", len(results))
         """
         span_id = self.start_span(name, attributes)
-        active = dict(_active_spans.get())
+        active = _get_active_spans()
         span = active.get(span_id, Span(name=name, span_id=span_id))
 
+        status = "ok"
+        error = None
         try:
             yield span
-            # 正常退出: 设置 ok 状态
-            self.end_span(span_id, status="ok")
-        except Exception as e:
-            # 异常退出: 记录 error 状态
+        except BaseException as e:
+            # 异常退出(包括 KeyboardInterrupt/SystemExit): 记录 error 状态
+            status = "error"
+            error = f"{type(e).__name__}: {e}"
             span.status = "error"
-            span.error = f"{type(e).__name__}: {e}"
-            self.end_span(span_id, status="error", error=span.error)
+            span.error = error
             raise
+        finally:
+            # 确保 span 始终被结束,即使在 BaseException 场景下也不会泄漏
+            self.end_span(span_id, status=status, error=error)
 
     # ==================== 属性操作 ====================
 
+    @silent(default=None)
     def set_attribute(
         self,
         span_id: str,
@@ -322,23 +343,21 @@ class Tracer:
             key: 属性键
             value: 属性值
         """
-        try:
-            active = dict(_active_spans.get())
-            span = active.get(span_id)
-            if span is None:
-                # 尝试按名称查找
-                for sid, s in active.items():
-                    if s.name == span_id:
-                        span = s
-                        break
-            if span:
-                span.set_attribute(key, value)
-                _active_spans.set(active)
-        except Exception:
-            pass
+        active = _get_active_spans()
+        span = active.get(span_id)
+        if span is None:
+            # 尝试按名称查找
+            for sid, s in active.items():
+                if s.name == span_id:
+                    span = s
+                    break
+        if span:
+            span.set_attribute(key, value)
+            _active_spans.set(active)
 
     # ==================== 查询接口 ====================
 
+    @silent(default=[])
     def get_traces(self, limit: int = 100) -> List[Dict[str, Any]]:
         """
         获取最近的 trace 记录。
@@ -349,15 +368,15 @@ class Tracer:
         Returns:
             span 字典列表(按时间倒序)
         """
-        try:
-            with self._lock:
-                traces = list(self._traces)
-            # 倒序,取最近 limit 条
-            traces = traces[-limit:][::-1]
-            return [t.to_dict() for t in traces]
-        except Exception:
+        with self._lock:
+            traces = list(self._traces)
+        # 倒序,取最近 limit 条
+        if limit <= 0:
             return []
+        traces = traces[-limit:][::-1]
+        return [t.to_dict() for t in traces]
 
+    @silent(default=None)
     def get_span(self, span_id: str) -> Optional[Dict[str, Any]]:
         """
         根据 span_id 查询单个 span。
@@ -368,15 +387,13 @@ class Tracer:
         Returns:
             span 字典(若存在),否则 None
         """
-        try:
-            with self._lock:
-                for span in self._traces:
-                    if span.span_id == span_id:
-                        return span.to_dict()
-            return None
-        except Exception:
-            return None
+        with self._lock:
+            for span in self._traces:
+                if span.span_id == span_id:
+                    return span.to_dict()
+        return None
 
+    @silent(default=[])
     def get_trace_tree(self) -> List[Dict[str, Any]]:
         """
         获取 trace 的树形结构。
@@ -386,37 +403,32 @@ class Tracer:
         Returns:
             树形字典列表,每个节点包含 span 信息与 children
         """
-        try:
-            with self._lock:
-                all_spans = list(self._traces)
+        with self._lock:
+            all_spans = list(self._traces)
 
-            # 构建 span_id -> 节点 的映射
-            nodes: Dict[str, Dict[str, Any]] = {}
-            roots: List[Dict[str, Any]] = []
-            for span in all_spans:
-                node = span.to_dict()
-                node["children"] = []
-                nodes[span.span_id] = node
+        # 构建 span_id -> 节点 的映射
+        nodes: Dict[str, Dict[str, Any]] = {}
+        roots: List[Dict[str, Any]] = []
+        for span in all_spans:
+            node = span.to_dict()
+            node["children"] = []
+            nodes[span.span_id] = node
 
-            # 组装父子关系
-            for span in all_spans:
-                node = nodes[span.span_id]
-                if span.parent_id and span.parent_id in nodes:
-                    nodes[span.parent_id]["children"].append(node)
-                else:
-                    roots.append(node)
+        # 组装父子关系
+        for span in all_spans:
+            node = nodes[span.span_id]
+            if span.parent_id and span.parent_id in nodes:
+                nodes[span.parent_id]["children"].append(node)
+            else:
+                roots.append(node)
 
-            return roots
-        except Exception:
-            return []
+        return roots
 
+    @silent(default=None)
     def clear(self) -> None:
         """清空所有 trace 记录。"""
-        try:
-            with self._lock:
-                self._traces.clear()
-        except Exception:
-            pass
+        with self._lock:
+            self._traces.clear()
 
 
 # ==================== 全局追踪器实例 ====================

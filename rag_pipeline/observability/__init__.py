@@ -67,6 +67,13 @@ from .health import (
     HealthChecker,
     get_health_checker,
 )
+from .audit_logger import (
+    AuditLogger,
+    AuditRecord,
+    AuditEventType,
+    get_audit_logger,
+    reset_audit_logger,
+)
 
 __all__ = [
     # 指标
@@ -84,6 +91,12 @@ __all__ = [
     # 健康检查
     "HealthChecker",
     "get_health_checker",
+    # 审计日志
+    "AuditLogger",
+    "AuditRecord",
+    "AuditEventType",
+    "get_audit_logger",
+    "reset_audit_logger",
 ]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

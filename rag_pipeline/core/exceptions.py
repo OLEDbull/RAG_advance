@@ -30,6 +30,8 @@ class RAGPipelineError(Exception):
         self.message = message
         self.context = context if context is not None else {}
         self.cause = cause
+        if cause is not None:
+            self.__cause__ = cause
 
     def __str__(self) -> str:
         """格式化异常输出,包含上下文信息。"""
@@ -72,3 +74,68 @@ class EvaluationError(RAGPipelineError):
 
 class ValidationError(RAGPipelineError):
     """数据校验错误:输入数据不符合预期格式或约束。"""
+
+
+class StorageError(RAGPipelineError):
+    """存储层错误（数据库、缓存、向量索引等）"""
+    pass
+
+
+class EmbeddingError(RAGPipelineError):
+    """Embedding 向量生成错误"""
+    pass
+
+
+class AuthError(RAGPipelineError):
+    """认证授权错误"""
+    pass
+
+
+# ==================== 统一异常处理工具 ====================
+
+from contextlib import contextmanager
+from typing import Optional as _Optional
+
+
+@contextmanager
+def stage_error(error_cls, operation: str,
+                context: _Optional[dict] = None,
+                logger=None):
+    """
+    统一的阶段异常处理上下文管理器。
+
+    消除各层编排器中重复的 try/except 模式:
+        except XxxError:
+            raise
+        except Exception as e:
+            raise XxxError(f"xxx失败", cause=e) from e
+
+    用法:
+        with stage_error(RetrievalError, "向量索引构建",
+                         context={"model": model_name}, logger=self.logger):
+            # 业务逻辑
+            ...
+
+    行为:
+    - error_cls 及其子类异常原样上抛(保留业务语义)
+    - 其他异常转换为 error_cls,附带 operation 描述与 context
+    - 若提供 logger,在转换时记录 warning 日志
+
+    Args:
+        error_cls: 目标异常类(RAGPipelineError 的子类)
+        operation: 操作描述(如 "向量索引构建")
+        context: 附加上下文字典
+        logger: 可选的日志器
+    """
+    try:
+        yield
+    except error_cls:
+        raise
+    except Exception as e:
+        if logger is not None:
+            logger.warning("%s失败: %s", operation, e, exc_info=True)
+        raise error_cls(
+            f"{operation}失败",
+            context=context,
+            cause=e,
+        ) from e

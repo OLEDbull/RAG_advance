@@ -86,12 +86,22 @@ class TestMockLLM:
         with pytest.raises(Exception):
             llm.generate("", sample_chunks)
 
-    def test_prompt_building(self, sample_chunks):
+    def test_prompt_building(self, make_chunk):
         """应正确构建 Prompt。"""
+        chunks = [
+            make_chunk(
+                content="RAG 是检索增强生成技术",
+                metadata={"source_path": "rag.md"},
+            ),
+            make_chunk(
+                content="BM25 是稀疏检索算法",
+                metadata={"source_path": "bm25.md"},
+            ),
+        ]
         llm = MockLLM()
-        prompt = llm.build_prompt("测试问题", sample_chunks)
+        prompt = llm.build_prompt("测试问题", chunks)
         assert "测试问题" in prompt
-        assert "[1]" in prompt
+        assert "[资料1]" in prompt
         assert "rag.md" in prompt
 
     def test_prompt_empty_context(self):

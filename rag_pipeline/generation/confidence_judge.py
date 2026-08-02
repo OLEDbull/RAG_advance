@@ -22,7 +22,7 @@
 from typing import List, Optional, Dict, Any
 
 from rag_pipeline.config import get_settings, get_logger
-from rag_pipeline.core import Chunk, Query, RetrievedItem, GenerationError, tokenize_simple
+from rag_pipeline.core import Chunk, Query, RetrievedItem, GenerationError, tokenize_simple, stage_error
 
 
 class ConfidenceJudge:
@@ -96,7 +96,7 @@ class ConfidenceJudge:
         Raises:
             GenerationError: 评估失败
         """
-        try:
+        with stage_error(GenerationError, f"置信度评估: {query.text[:50]}", logger=self.logger):
             # 各维度评分
             coverage = self._score_coverage(query, retrieved_items)
             citation = self._score_citation(citation_count, len(retrieved_items))
@@ -141,12 +141,6 @@ class ConfidenceJudge:
                 coverage, citation, completeness, certainty, relevance,
             )
             return result
-
-        except Exception as e:
-            raise GenerationError(
-                f"置信度评估失败: {query.text[:50]}",
-                cause=e,
-            ) from e
 
     def _score_coverage(self, query: Query,
                         retrieved_items: List[RetrievedItem]) -> float:
@@ -227,6 +221,8 @@ class ConfidenceJudge:
         答案确定性:检测不确定表述。
 
         包含"无法回答""不确定"等表述时降低分数。
+        按信号长度降序匹配,匹配后遮盖已匹配区域,避免重叠信号重复计数
+        (如"根据现有资料无法回答"同时匹配"根据现有资料无法"和"无法回答")。
 
         Args:
             answer: 答案文本
@@ -237,14 +233,19 @@ class ConfidenceJudge:
         if not answer:
             return 0.0
 
-        answer_lower = answer.lower()
-        signal_count = 0
-        for signal in self._UNCERTAINTY_SIGNALS:
-            if signal in answer_lower or signal in answer:
-                signal_count += 1
+        # 按长度降序排列,优先匹配最长信号
+        sorted_signals = sorted(self._UNCERTAINTY_SIGNALS, key=len, reverse=True)
 
-        # 每个不确定信号扣 0.15(避免过度惩罚正常表述)
-        score = 1.0 - signal_count * 0.15
+        # 复制答案,匹配后用等长空格替换已匹配区域,防止短信号重复匹配
+        masked = answer
+        signal_count = 0
+        for signal in sorted_signals:
+            if signal in masked:
+                signal_count += 1
+                masked = masked.replace(signal, " " * len(signal))
+
+        # 每个不确定信号扣 0.25(强不确定表述应显著降低确定性分数)
+        score = 1.0 - signal_count * 0.25
         return max(score, 0.0)
 
     def _score_relevance(self, retrieved_items: List[RetrievedItem]) -> float:
